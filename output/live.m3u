@@ -2843,6 +2843,24 @@ https://txmov2.a.kwimgs.com/bs3/video-hls/5251197255879398624_hlshd15.m3u8
 https://p2.bdstatic.com/rtmp.liveshow.lss-user.baidubce.com/live/stream_bduid_6488563992_8982723413/merged_1707497046297_88536_25144_41936.m3u8
 #EXTINF:-1 tvg-logo="http://123.57.58.70:5678/data/icon/春晚.png" group-title="历年春晚",春晚2025
 https://res.cctvnews.cctv.com/video/3005/record/cctv/merge1/133396667284143308839013005/8fbd6180bdef4da19f6155cf6b4652e1-4.m3u8
+#EXTINF:-1 tvg-logo="https://epg.yang-1989.xyz/logo/哔哩哔哩.png" group-title="•游戏「赛事」",「B站」CS 2
+https://cdn.ttvb.eu.org/bilibili/21622811
+#EXTINF:-1 tvg-logo="https://epg.yang-1989.xyz/logo/虎牙.png" group-title="•游戏「赛事」",「虎牙」CS 2
+https://cdn.ttvb.eu.org/huya/483917
+#EXTINF:-1 tvg-logo="https://epg.yang-1989.xyz/logo/虎牙.png" group-title="•游戏「赛事」",「虎牙」DOTA2
+https://cdn.ttvb.eu.org/huya/660118
+#EXTINF:-1 tvg-logo="https://epg.yang-1989.xyz/logo/哔哩哔哩.png" group-title="•游戏「赛事」",「B站」QQ飞车•手游
+https://cdn.ttvb.eu.org/bilibili/21743919
+#EXTINF:-1 tvg-logo="https://epg.yang-1989.xyz/logo/斗鱼.png" group-title="•游戏「赛事」",「斗鱼」QQ飞车•手游
+https://cdn.ttvb.eu.org/douyu/5040227
+#EXTINF:-1 tvg-logo="https://epg.yang-1989.xyz/logo/哔哩哔哩.png" group-title="•游戏「赛事」",「B站」JJ斗地主
+https://cdn.ttvb.eu.org/bilibili/22021983
+#EXTINF:-1 tvg-logo="https://epg.yang-1989.xyz/logo/斗鱼.png" group-title="•游戏「赛事」",「斗鱼」JJ斗地主
+https://cdn.ttvb.eu.org/douyu/488743
+#EXTINF:-1 tvg-logo="https://epg.yang-1989.xyz/logo/斗鱼.png" group-title="•游戏「赛事」",「斗鱼」FIFA
+https://cdn.ttvb.eu.org/douyu/7692166
+#EXTINF:-1 tvg-logo="https://epg.yang-1989.xyz/logo/虎牙.png" group-title="•影视「轮播」",哆啦A梦「动漫」
+https://cdn.ttvb.eu.org/huya/11601963
 #EXTINF:-1 tvg-name="CCTV1" tvg-logo="https://live.fanmingming.cn/tv/CCTV1.png" group-title="央视频道",CCTV-1综合
 http://[2409:8087:8:21::18]:6610/otttv.bj.chinamobile.com/PLTV/88888888/224/3221226895/1.m3u8?
 #EXTINF:-1 tvg-name="CCTV2" tvg-logo="https://live.fanmingming.cn/tv/CCTV2.png" group-title="央视频道",CCTV-2财经
@@ -4233,10 +4251,6 @@ https://vip2.slbfsl.com/20230404/hnt5LdCX/index.m3u8
 https://vip2.slbfsl.com/20230404/5Bm6BKp7/index.m3u8
 #EXTINF:-1 tvg-logo="https://epg.yang-1989.xyz/logo/哔哩哔哩.png" group-title="•游戏「赛事」",「B站」热门赛事
 http://dns.yiandrive.com:15907/bilibili/10
-#EXTINF:-1 tvg-logo="https://epg.yang-1989.xyz/logo/哔哩哔哩.png" group-title="•游戏「赛事」",「B站」CS 2
-https://cdn.ttvb.eu.org/bilibili/21622811
-#EXTINF:-1 tvg-logo="https://epg.yang-1989.xyz/logo/虎牙.png" group-title="•游戏「赛事」",「虎牙」CS 2
-https://cdn.ttvb.eu.org/huya/483917
 #EXTINF:-1 tvg-logo="https://epg.yang-1989.xyz/logo/哔哩哔哩.png" group-title="•游戏「赛事」",「B站」英雄联盟
 https://cdn.ttvb.eu.org/bilibili/6
 #EXTINF:-1 tvg-logo="https://epg.yang-1989.xyz/logo/哔哩哔哩.png" group-title="•游戏「赛事」",「B站」英雄联盟•手游
@@ -4247,8 +4261,6 @@ https://cdn.ttvb.eu.org/bilibili/55
 https://cdn.ttvb.eu.org/bilibili/21654762
 #EXTINF:-1 tvg-logo="https://epg.yang-1989.xyz/logo/哔哩哔哩.png" group-title="•游戏「赛事」",「B站」绝地求生
 https://cdn.ttvb.eu.org/bilibili/98
-#EXTINF:-1 tvg-logo="https://epg.yang-1989.xyz/logo/虎牙.png" group-title="•游戏「赛事」",「虎牙」DOTA2
-https://cdn.ttvb.eu.org/huya/660118
 #EXTINF:-1 tvg-logo="https://epg.yang-1989.xyz/logo/斗鱼.png" group-title="•游戏「赛事」",「斗鱼」DOTA2
 https://cdn.ttvb.eu.org/douyu/3811559
 #EXTINF:-1 tvg-logo="https://epg.yang-1989.xyz/logo/哔哩哔哩.png" group-title="•游戏「赛事」",「B站」使命召唤•手游
@@ -4257,16 +4269,6 @@ https://cdn.ttvb.eu.org/bilibili/22741849
 https://cdn.ttvb.eu.org/bilibili/5555
 #EXTINF:-1 tvg-logo="https://epg.yang-1989.xyz/logo/哔哩哔哩.png" group-title="•游戏「赛事」",「B站」无畏契约
 https://cdn.ttvb.eu.org/bilibili/22908869
-#EXTINF:-1 tvg-logo="https://epg.yang-1989.xyz/logo/哔哩哔哩.png" group-title="•游戏「赛事」",「B站」QQ飞车•手游
-https://cdn.ttvb.eu.org/bilibili/21743919
-#EXTINF:-1 tvg-logo="https://epg.yang-1989.xyz/logo/斗鱼.png" group-title="•游戏「赛事」",「斗鱼」QQ飞车•手游
-https://cdn.ttvb.eu.org/douyu/5040227
-#EXTINF:-1 tvg-logo="https://epg.yang-1989.xyz/logo/哔哩哔哩.png" group-title="•游戏「赛事」",「B站」JJ斗地主
-https://cdn.ttvb.eu.org/bilibili/22021983
-#EXTINF:-1 tvg-logo="https://epg.yang-1989.xyz/logo/斗鱼.png" group-title="•游戏「赛事」",「斗鱼」JJ斗地主
-https://cdn.ttvb.eu.org/douyu/488743
-#EXTINF:-1 tvg-logo="https://epg.yang-1989.xyz/logo/斗鱼.png" group-title="•游戏「赛事」",「斗鱼」FIFA
-https://cdn.ttvb.eu.org/douyu/7692166
 #EXTINF:-1 tvg-logo="https://epg.yang-1989.xyz/logo/虎牙.png" group-title="•影视「轮播」",电视剧•1「解说」
 https://cdn.ttvb.eu.org/huya/21277391
 #EXTINF:-1 tvg-logo="https://epg.yang-1989.xyz/logo/虎牙.png" group-title="•影视「轮播」",电视剧•2「解说」
@@ -4283,8 +4285,6 @@ https://cdn.ttvb.eu.org/huya/19757963
 https://cdn.ttvb.eu.org/huya/20985858
 #EXTINF:-1 tvg-logo="https://epg.yang-1989.xyz/logo/虎牙.png" group-title="•影视「轮播」",挨饿德•2「其他」
 https://cdn.ttvb.eu.org/huya/17693860
-#EXTINF:-1 tvg-logo="https://epg.yang-1989.xyz/logo/虎牙.png" group-title="•影视「轮播」",哆啦A梦「动漫」
-https://cdn.ttvb.eu.org/huya/11601963
 #EXTINF:-1 tvg-logo="https://gcore.jsdelivr.net/gh/taksssss/tv/icon/CCTV1.png" group-title="央视频道",CCTV1
 http://173.208.212.130:8181/720p/cctv1.m3u8
 #EXTINF:-1 tvg-logo="https://gcore.jsdelivr.net/gh/taksssss/tv/icon/CCTV1.png" group-title="央视频道",CCTV1
