@@ -55,4 +55,19 @@ jobs:
             exit 0
           fi
           git commit -m "chore: refresh source snapshots $(date -u '+%Y-%m-%d %H:%M UTC')"
-          git push
+          for attempt in 1 2 3; do
+            git fetch origin main
+            git reset --soft origin/main
+            git add output/
+            if git diff --cached --quiet; then
+              echo "Snapshots already match the latest main branch."
+              exit 0
+            fi
+            git commit --amend --no-edit
+            if git push origin HEAD:main; then
+              exit 0
+            fi
+            echo "Push raced with another update; retrying ($attempt/3)."
+          done
+          echo "Could not publish snapshots after three attempts."
+          exit 1
