@@ -26,6 +26,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Test source filtering and playlist parsing
+        run: python3 -m unittest discover -s tests -v
       - name: Fetch, filter and publish independent source catalogs
         run: python3 update_sources.py
       - name: Validate output files

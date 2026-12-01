@@ -87,14 +87,15 @@ class PublicRedirectHandler(urllib.request.HTTPRedirectHandler):
 HTTP = urllib.request.build_opener(PublicRedirectHandler())
 
 
-def fetch(url: str, max_bytes: int, user_agent: str = "") -> tuple[bytes, int]:
+def fetch(url: str, max_bytes: int, user_agent: str = "",
+          timeout: int = 12) -> tuple[bytes, int]:
     if not public_http_url(url):
         raise ValueError("unsupported URL")
     validate_public_resolution(url)
     agent = user_agent if user_agent and len(user_agent) <= 512 else UA
     request = urllib.request.Request(request_url(url), headers={"User-Agent": agent, "Accept": "*/*"})
     started = time.monotonic()
-    with HTTP.open(request, timeout=12) as response:
+    with HTTP.open(request, timeout=timeout) as response:
         if response.status < 200 or response.status >= 300:
             raise OSError(f"HTTP {response.status}")
         final_url = response.geturl()
@@ -136,6 +137,26 @@ def source_key(site: dict) -> str:
     return str(site.get("key", "")).strip()
 
 
+def probe_site(site: dict) -> tuple[bool, int]:
+    api = str(site.get("api", "")).strip()
+    parts = urllib.parse.urlsplit(api)
+    query = urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
+    keys = {key.lower() for key, _ in query}
+    if "ac" not in keys:
+        query.append(("ac", "list"))
+    if "pg" not in keys:
+        query.append(("pg", "1"))
+    target = urllib.parse.urlunsplit(
+        (parts.scheme, parts.netloc, parts.path, urllib.parse.urlencode(query), parts.fragment)
+    )
+    try:
+        body, elapsed = fetch(target, 128 * 1024, timeout=4)
+        text = body.decode("utf-8-sig", errors="replace").lstrip()
+        return bool(text.startswith(("{", "<"))), elapsed
+    except Exception:
+        return False, 4_000
+
+
 def collect_vod(config: dict, max_bytes: int, max_depth: int, child_limit: int) -> tuple[dict, dict]:
     started = time.monotonic()
     found: dict[str, dict] = {}
@@ -171,15 +192,15 @@ def collect_vod(config: dict, max_bytes: int, max_depth: int, child_limit: int) 
                     continue
                 old = found.get(key)
                 if old is None:
-                    item["xmintvUpdaterLatencyMs"] = elapsed
                     found[key] = item
                 else:
                     # Keep distinct API endpoints under stable unique keys; do not
                     # collapse different sources just because the display key repeats.
                     identity = f"{key}:{hashlib.sha256(str(item.get('api')).encode()).hexdigest()[:8]}"
-                    if item.get("api") != old.get("api"):
+                    if item.get("api") == old.get("api"):
+                        old.update(item)
+                    else:
                         item["key"] = identity
-                        item["xmintvUpdaterLatencyMs"] = elapsed
                         found[identity] = item
             if depth < max_depth:
                 children = obj.get("urls", [])
@@ -194,11 +215,21 @@ def collect_vod(config: dict, max_bytes: int, max_depth: int, child_limit: int) 
             log("vod", url, f"failed: {type(error).__name__}: {error}")
     if not found:
         raise RuntimeError("VOD update produced no valid HTTP CMS sites")
-    result = {"spider": "", "sites": list(found.values()), "lives": [], "parses": []}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=24) as pool:
+        measured = list(pool.map(probe_site, found.values()))
+    for item, (responded, elapsed) in zip(found.values(), measured):
+        item["xmintvUpdaterProbeMs"] = elapsed if responded else -1
+    ordered_sites = list(found.values())
+    ordered_sites.sort(key=lambda item: (
+        int(item.get("xmintvUpdaterProbeMs", -1)) < 0,
+        int(item.get("xmintvUpdaterProbeMs", -1)) if int(item.get("xmintvUpdaterProbeMs", -1)) >= 0 else 2**31,
+    ))
+    result = {"spider": "", "sites": ordered_sites, "lives": [], "parses": []}
     status = {
         "updatedAt": dt.datetime.now(dt.timezone.utc).isoformat(),
         "sourceCount": len(found),
         "retainedLastGood": retained,
+        "respondingApis": sum(1 for item in found.values() if int(item.get("xmintvUpdaterProbeMs", -1)) >= 0),
         "feedCount": len(visited),
         "failedFeeds": len(failed),
         "elapsedMs": int((time.monotonic() - started) * 1000),

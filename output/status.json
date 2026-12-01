@@ -1,29 +1,30 @@
 {
-  "updatedAt": "2026-12-01T13:14:34.115463+00:00",
+  "updatedAt": "2026-12-01T13:36:09.977820+00:00",
   "results": {
     "vod": {
-      "updatedAt": "2026-12-01T13:09:55.872840+00:00",
+      "updatedAt": "2026-12-01T13:31:48.491204+00:00",
       "sourceCount": 172,
-      "retainedLastGood": 144,
+      "retainedLastGood": 172,
+      "respondingApis": 85,
       "feedCount": 3,
       "failedFeeds": 0,
-      "elapsedMs": 6312
+      "elapsedMs": 44625
     },
     "television": {
-      "updatedAt": "2026-12-01T13:12:36.440936+00:00",
-      "channelRoutes": 2636,
-      "retainedLastGood": 0,
+      "updatedAt": "2026-12-01T13:33:52.493296+00:00",
+      "channelRoutes": 2844,
+      "retainedLastGood": 1654,
       "feedCount": 7,
-      "failedFeeds": 0,
-      "elapsedMs": 160578
+      "failedFeeds": 17,
+      "elapsedMs": 124000
     },
     "live": {
-      "updatedAt": "2026-12-01T13:14:34.112467+00:00",
-      "channelRoutes": 2237,
-      "retainedLastGood": 0,
+      "updatedAt": "2026-12-01T13:36:09.974821+00:00",
+      "channelRoutes": 2218,
+      "retainedLastGood": 1422,
       "feedCount": 6,
-      "failedFeeds": 1,
-      "elapsedMs": 117671
+      "failedFeeds": 19,
+      "elapsedMs": 137484
     }
   },
   "errors": {}
