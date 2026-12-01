@@ -1,0 +1,27 @@
+{
+  "vodCatalogs": [
+    "https://cdn.jsdelivr.net/gh/tianyue111/tvboxsource@main/tvbox_nonadult.json",
+    "https://cdn.jsdelivr.net/gh/qist/tvbox@master/0821.json",
+    "https://cdn.jsdelivr.net/gh/Lightconer/tvbox-ysc-config@main/output/单仓聚合.json"
+  ],
+  "televisionFeeds": [
+    "https://cdn.jsdelivr.net/gh/tianyue111/tvboxsource@main/tvbox_nonadult.json",
+    "https://gitee.com/smithlo/IPV6/raw/master/playlist.txt",
+    "https://gitee.com/lixiao-1-98/iptv/raw/master/ipv4.txt",
+    "https://iptv-org.github.io/iptv/countries/cn.m3u",
+    "https://raw.githubusercontent.com/fanmingming/live/main/tv/m3u/itv.m3u",
+    "https://raw.githubusercontent.com/YueChan/Live/main/IPTV.m3u",
+    "https://raw.githubusercontent.com/iptv-org/iptv/master/streams/cn.m3u"
+  ],
+  "liveFeeds": [
+    "https://cdn.jsdelivr.net/gh/tianyue111/tvboxsource@main/tvbox_nonadult.json",
+    "https://gitee.com/smithlo/IPV6/raw/master/playlist.txt",
+    "https://gitee.com/lixiao-1-98/iptv/raw/master/ipv4.txt",
+    "https://raw.githubusercontent.com/wwb521/live/main/tv.m3u",
+    "https://raw.githubusercontent.com/fanmingming/live/main/tv/m3u/global.m3u",
+    "https://raw.githubusercontent.com/fanmingming/live/main/tv/m3u/ipv6.m3u"
+  ],
+  "maxBytes": 4194304,
+  "maxCatalogDepth": 2,
+  "maxCatalogChildren": 24
+}

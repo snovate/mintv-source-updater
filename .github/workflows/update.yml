@@ -1,0 +1,56 @@
+name: Update MinTV source snapshots
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 20 * * *"
+  push:
+    paths:
+      - "sources.json"
+      - "update_sources.py"
+      - ".github/workflows/update.yml"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: mintv-source-update
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Fetch, filter and publish independent source catalogs
+        run: python3 update_sources.py
+      - name: Validate output files
+        run: |
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          root = Path("output")
+          vod = json.loads((root / "vod.json").read_text(encoding="utf-8"))
+          assert isinstance(vod.get("sites"), list) and vod["sites"]
+          assert all(int(site.get("type", -1)) in (0, 1) and not site.get("jar") for site in vod["sites"])
+          for name in ("television.m3u", "live.m3u"):
+              text = (root / name).read_text(encoding="utf-8")
+              assert text.startswith("#EXTM3U") and "#EXTINF:" in text
+          json.loads((root / "status.json").read_text(encoding="utf-8"))
+          print("Validated VOD, television and live outputs.")
+          PY
+      - name: Commit changed snapshots
+        run: |
+          git config user.name "mintv-source-bot"
+          git config user.email "mintv-source-bot@users.noreply.github.com"
+          git add output/
+          if git diff --cached --quiet; then
+            echo "No source changes."
+            exit 0
+          fi
+          git commit -m "chore: refresh source snapshots $(date -u '+%Y-%m-%d %H:%M UTC')"
+          git push

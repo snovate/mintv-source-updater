@@ -1,0 +1,30 @@
+{
+  "updatedAt": "2026-12-01T13:14:34.115463+00:00",
+  "results": {
+    "vod": {
+      "updatedAt": "2026-12-01T13:09:55.872840+00:00",
+      "sourceCount": 172,
+      "retainedLastGood": 144,
+      "feedCount": 3,
+      "failedFeeds": 0,
+      "elapsedMs": 6312
+    },
+    "television": {
+      "updatedAt": "2026-12-01T13:12:36.440936+00:00",
+      "channelRoutes": 2636,
+      "retainedLastGood": 0,
+      "feedCount": 7,
+      "failedFeeds": 0,
+      "elapsedMs": 160578
+    },
+    "live": {
+      "updatedAt": "2026-12-01T13:14:34.112467+00:00",
+      "channelRoutes": 2237,
+      "retainedLastGood": 0,
+      "feedCount": 6,
+      "failedFeeds": 1,
+      "elapsedMs": 117671
+    }
+  },
+  "errors": {}
+}
