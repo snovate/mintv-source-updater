@@ -23,5 +23,15 @@
   ],
   "maxBytes": 4194304,
   "maxCatalogDepth": 2,
-  "maxCatalogChildren": 24
+  "maxCatalogChildren": 24,
+  "limits": {
+    "vodMaxSites": 500,
+    "vodMinSites": 100,
+    "televisionMaxRoutes": 3000,
+    "televisionMinRoutes": 1000,
+    "liveMaxRoutes": 3000,
+    "liveMinRoutes": 1000,
+    "maxRoutesPerChannel": 5,
+    "maxProbeRoutes": 6000
+  }
 }

@@ -12,27 +12,22 @@ run manually from the Actions tab. It keeps prior output files if a source group
 fails or parses to an empty result. Each output is written atomically and validated
 before GitHub Actions commits it.
 
-## Setup
+## Self-hosting model
 
-1. Create a public repository named `mintv-source-updater` under the GitHub account
-   used by MinTV.
-2. Push this directory to the `main` branch.
-3. In **Settings → Actions → General**, allow workflows to read and write repository
-   contents. `GITHUB_TOKEN` is supplied by GitHub Actions; no personal token is stored.
-4. Run **Actions → Update MinTV source snapshots → Run workflow** once.
-5. Confirm the three files appear under `output/`.
+This repository is an implementation reference, not a shared public source service
+or a promise that its generated playlists are suitable for every user. Operators
+who want automatic updates should maintain their own source configuration, generated
+snapshots, and client feed settings under infrastructure they control. Do not point
+all installations at one maintainer-owned feed or assume that a public feed is
+private, stable, or universally reachable.
 
-The client feed URLs are:
-
-```text
-https://cdn.jsdelivr.net/gh/snovate/mintv-source-updater@main/output/vod.json
-https://cdn.jsdelivr.net/gh/snovate/mintv-source-updater@main/output/television.m3u
-https://cdn.jsdelivr.net/gh/snovate/mintv-source-updater@main/output/live.m3u
-```
-
-Raw GitHub fallbacks are configured in the Android client. Remote snapshots are
-optional additions: a missing/failed/empty remote never replaces local or last-good
-client data.
+The updater separates VOD, television, and live data so each can be curated and
+validated independently. Adapt the upstream catalog list and health policy to the
+operator's network, jurisdiction, and playback environment. The client should use
+the operator's own published endpoint, retain its last-known-good local snapshot,
+and fall back locally when a remote update is unavailable. Deployment credentials
+and account-specific feed addresses should be configured by each operator and must
+not be copied into this public documentation.
 
 ## Safety and scope
 

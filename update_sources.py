@@ -18,6 +18,7 @@ import re
 import socket
 import sys
 import time
+import xml.etree.ElementTree as ET
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -26,7 +27,16 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 OUTPUT = ROOT / "output"
 CONFIG = ROOT / "sources.json"
-UA = "MinTV-SourceUpdater/1.0 (+https://github.com/snovate/mintv-source-updater)"
+UA = "MinTV-SourceUpdater/1.0"
+VOD_MAX_SITES = 500
+VOD_MIN_SITES = 100
+PLAYLIST_MAX_ROUTES = 3000
+PLAYLIST_MIN_ROUTES = 1000
+MAX_ROUTES_PER_CHANNEL = 5
+MAX_PROBE_ROUTES = 6000
+PROBE_TIMEOUT_SECONDS = 4
+RETIRE_AFTER_FAILURES = 3
+HEALTH_RETENTION_DAYS = 90
 ADULT = re.compile(
     r"(成人|色情|情色|伦理片|番号|麻豆|天美|porn|xxx|adult|javdb|jable|hentai)",
     re.IGNORECASE,
@@ -137,6 +147,85 @@ def source_key(site: dict) -> str:
     return str(site.get("key", "")).strip()
 
 
+def health_identity(kind: str, identity: str) -> str:
+    digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()
+    return f"{kind}:{digest}"
+
+
+def read_health_state() -> dict:
+    try:
+        value = read_json((OUTPUT / "health-state.json").read_bytes())
+        routes = value.get("routes", {})
+        return {"routes": routes if isinstance(routes, dict) else {}}
+    except Exception:
+        return {"routes": {}}
+
+
+def update_health_state(kind: str, checks: list[tuple[str, bool, int]]) -> None:
+    state = read_health_state()
+    routes = state["routes"]
+    now = dt.datetime.now(dt.timezone.utc)
+    now_text = now.isoformat()
+    for identity, available, elapsed in checks:
+        key = health_identity(kind, identity)
+        previous = routes.get(key, {})
+        if not isinstance(previous, dict):
+            previous = {}
+        failures = 0 if available else int(previous.get("consecutiveFailures", 0)) + 1
+        row = {
+            "lastCheckedAt": now_text,
+            "lastSuccessAt": now_text if available else previous.get("lastSuccessAt", ""),
+            "lastLatencyMs": elapsed if available else previous.get("lastLatencyMs", -1),
+            "consecutiveFailures": failures,
+            "status": "available" if available else (
+                "retired" if failures >= RETIRE_AFTER_FAILURES else "quarantined"
+            ),
+        }
+        routes[key] = row
+    cutoff = now - dt.timedelta(days=HEALTH_RETENTION_DAYS)
+    kept = {}
+    for key, value in routes.items():
+        if not isinstance(value, dict):
+            continue
+        try:
+            checked = dt.datetime.fromisoformat(str(value.get("lastCheckedAt", "")).replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if checked >= cutoff:
+            kept[key] = value
+    state["routes"] = kept
+    publish("health-state.json", state)
+
+
+def valid_cms_response(body: bytes) -> bool:
+    text = body.decode("utf-8-sig", errors="replace").strip()
+    if not text:
+        return False
+    try:
+        value = json.loads(text)
+        if not isinstance(value, dict):
+            return False
+        rows = value.get("list")
+        if isinstance(rows, list) and rows:
+            return any(isinstance(row, dict) for row in rows)
+        # Some CMS endpoints return a non-empty category/list envelope with a
+        # total count but omit the rows on the first page. Accept only a
+        # recognizable CMS shape, not arbitrary JSON or an HTML error page.
+        return any(key in value for key in ("class", "class_list", "classlist")) and (
+            bool(value.get("class") or value.get("class_list") or value.get("classlist"))
+        )
+    except json.JSONDecodeError:
+        try:
+            root = ET.fromstring(text)
+        except ET.ParseError:
+            return False
+        tag = root.tag.rsplit("}", 1)[-1].lower()
+        return tag in {"rss", "root"} and any(
+            node.tag.rsplit("}", 1)[-1].lower() in {"video", "list", "class"}
+            for node in root.iter()
+        )
+
+
 def probe_site(site: dict) -> tuple[bool, int]:
     api = str(site.get("api", "")).strip()
     parts = urllib.parse.urlsplit(api)
@@ -150,24 +239,27 @@ def probe_site(site: dict) -> tuple[bool, int]:
         (parts.scheme, parts.netloc, parts.path, urllib.parse.urlencode(query), parts.fragment)
     )
     try:
-        body, elapsed = fetch(target, 128 * 1024, timeout=4)
-        text = body.decode("utf-8-sig", errors="replace").lstrip()
-        return bool(text.startswith(("{", "<"))), elapsed
+        body, elapsed = fetch(target, 128 * 1024, timeout=PROBE_TIMEOUT_SECONDS)
+        return valid_cms_response(body), elapsed
     except Exception:
-        return False, 4_000
+        return False, PROBE_TIMEOUT_SECONDS * 1000
 
 
-def collect_vod(config: dict, max_bytes: int, max_depth: int, child_limit: int) -> tuple[dict, dict]:
+def collect_vod(config: dict, max_bytes: int, max_depth: int, child_limit: int,
+                limits: dict | None = None) -> tuple[dict, dict]:
+    limits = limits or {}
+    max_sites = max(1, min(500, int(limits.get("vodMaxSites", VOD_MAX_SITES))))
+    min_sites = max(1, min(max_sites, int(limits.get("vodMinSites", VOD_MIN_SITES))))
     started = time.monotonic()
     found: dict[str, dict] = {}
-    retained = 0
+    previous_keys: set[str] = set()
     try:
         previous = read_json((OUTPUT / "vod.json").read_bytes())
         for site in previous.get("sites", []):
             if eligible_site(site):
                 item = dict(site)
                 found[source_key(item)] = item
-                retained += 1
+                previous_keys.add(source_key(item))
     except Exception:
         pass
     feeds = config.get("vodCatalogs", [])
@@ -213,27 +305,49 @@ def collect_vod(config: dict, max_bytes: int, max_depth: int, child_limit: int) 
         except Exception as error:  # keep the last good aggregate on an upstream failure
             failed.append(url)
             log("vod", url, f"failed: {type(error).__name__}: {error}")
-    if not found:
-        raise RuntimeError("VOD update produced no valid HTTP CMS sites")
-    with concurrent.futures.ThreadPoolExecutor(max_workers=24) as pool:
-        measured = list(pool.map(probe_site, found.values()))
-    for item, (responded, elapsed) in zip(found.values(), measured):
-        item["xmintvUpdaterProbeMs"] = elapsed if responded else -1
-    ordered_sites = list(found.values())
-    ordered_sites.sort(key=lambda item: (
-        int(item.get("xmintvUpdaterProbeMs", -1)) < 0,
-        int(item.get("xmintvUpdaterProbeMs", -1)) if int(item.get("xmintvUpdaterProbeMs", -1)) >= 0 else 2**31,
+    candidates = list(found.values())
+    candidates.sort(key=lambda item: (
+        0 if source_key(item) in previous_keys else 1,
+        int(item.get("xmintvUpdaterProbeMs", 2**31))
+        if str(item.get("xmintvUpdaterProbeMs", "")).isdigit() else 2**31,
     ))
-    result = {"spider": "", "sites": ordered_sites, "lives": [], "parses": []}
+    probe_limit = max(max_sites, min(MAX_PROBE_ROUTES, int(limits.get("maxProbeRoutes", max_sites * 4))))
+    candidates = candidates[:probe_limit]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=32) as pool:
+        measured = list(pool.map(probe_site, candidates))
+    validated = []
+    health_checks = []
+    for item, (responded, elapsed) in zip(candidates, measured):
+        item["xmintvUpdaterProbeMs"] = elapsed if responded else -1
+        item["xmintvUpdaterValidatedAt"] = dt.datetime.now(dt.timezone.utc).isoformat() if responded else ""
+        health_checks.append((source_key(item) + "\n" + str(item.get("api", "")), responded, elapsed))
+        if responded:
+            validated.append(item)
+    update_health_state("vod", health_checks)
+    validated.sort(key=lambda item: (
+        int(item.get("xmintvUpdaterProbeMs", 2**31)),
+        source_key(item).casefold(),
+    ))
+    ordered_sites = validated[:max_sites]
     status = {
         "updatedAt": dt.datetime.now(dt.timezone.utc).isoformat(),
-        "sourceCount": len(found),
-        "retainedLastGood": retained,
-        "respondingApis": sum(1 for item in found.values() if int(item.get("xmintvUpdaterProbeMs", -1)) >= 0),
+        "candidateCount": len(candidates),
+        "sourceCount": len(ordered_sites),
+        "retainedLastGoodCandidates": len(previous_keys),
+        "respondingApis": len(validated),
+        "minimumRequired": min_sites,
+        "maximumAllowed": max_sites,
         "feedCount": len(visited),
         "failedFeeds": len(failed),
         "elapsedMs": int((time.monotonic() - started) * 1000),
     }
+    if len(ordered_sites) < min_sites:
+        raise RuntimeError(
+            f"VOD validated source count {len(ordered_sites)} is below minimum {min_sites}; "
+            f"candidateCount={len(candidates)}, retainedLastGoodCandidates={len(previous_keys)}, "
+            f"feedCount={len(visited)}, failedFeeds={len(failed)}; keeping last-good"
+        )
+    result = {"spider": "", "sites": ordered_sites, "lives": [], "parses": []}
     return result, status
 
 
@@ -329,21 +443,277 @@ def load_playlist_feed(url: str, max_bytes: int, child_limit: int
     return rows, len(body), 0
 
 
-def collect_playlists(urls: list[str], max_bytes: int, child_limit: int,
-                      previous_name: str) -> tuple[list[str], dict]:
+def channel_key(row: tuple[str, str, str, list[str]]) -> str:
+    name, _, info, _ = row
+    tvg = re.search(r'(?:^|\s)tvg-id="([^"]+)"', info, re.IGNORECASE)
+    identity = tvg.group(1) if tvg else name
+    return re.sub(r"[^\w]+", "", identity.casefold(), flags=re.UNICODE) or \
+        re.sub(r"[^\w]+", "", name.casefold(), flags=re.UNICODE)
+
+
+def stream_url(row: tuple[str, str, str, list[str]]) -> str:
+    value = row[3][-1] if row[3] else ""
+    return value.split("|", 1)[0].split("$", 1)[0].strip()
+
+
+def fetch_probe(url: str, max_bytes: int = 256 * 1024,
+                headers: dict[str, str] | None = None) -> tuple[bytes, str]:
+    if not public_http_url(url):
+        raise ValueError("unsupported media URL")
+    validate_public_resolution(url)
+    request_headers = {
+        "User-Agent": UA,
+        "Accept": "*/*",
+        "Range": f"bytes=0-{max_bytes - 1}",
+    }
+    for key, value in (headers or {}).items():
+        if key and value and not any(char in key + value for char in "\r\n"):
+            request_headers[key] = value[:2048]
+    request = urllib.request.Request(
+        request_url(url),
+        headers=request_headers,
+    )
+    with HTTP.open(request, timeout=PROBE_TIMEOUT_SECONDS) as response:
+        if response.status < 200 or response.status >= 300:
+            raise OSError(f"HTTP {response.status}")
+        if not public_http_url(response.geturl()):
+            raise ValueError("redirected to a non-public media URL")
+        body = response.read(max_bytes)
+        content_type = response.headers.get("Content-Type", "").lower()
+    if not body:
+        raise ValueError("empty media response")
+    return body, content_type
+
+
+def media_segment_valid(body: bytes, content_type: str) -> bool:
+    transport_stream = len(body) > 376 and body[0] == 0x47 and body[188] == 0x47
+    mp4 = len(body) > 8 and body[4:8] in (b"ftyp", b"styp", b"moof", b"mdat")
+    aac = len(body) > 7 and body[0] == 0xFF and (body[1] & 0xF6) == 0xF0
+    mp3 = body.startswith(b"ID3") or (
+        len(body) > 2 and body[0] == 0xFF and (body[1] & 0xE0) == 0xE0
+    )
+    return (
+        content_type.startswith(("video/", "audio/"))
+        or transport_stream
+        or mp4
+        or aac
+        or mp3
+    )
+
+
+def probe_headers(row: tuple[str, str, str, list[str]]) -> dict[str, str]:
+    """Read common TVBox/M3U request headers without executing source metadata."""
+    headers: dict[str, str] = {}
+    info = row[2]
+    for attribute, header in (
+        ("http-user-agent", "User-Agent"),
+        ("http-useragent", "User-Agent"),
+        ("http-referrer", "Referer"),
+        ("http-referer", "Referer"),
+        ("http-origin", "Origin"),
+    ):
+        match = re.search(rf'(?:^|\s){re.escape(attribute)}="([^"]*)"', info, re.IGNORECASE)
+        if match:
+            headers[header] = match.group(1)
+    for metadata in row[3]:
+        if metadata.startswith("#EXTHTTP:"):
+            try:
+                value = json.loads(metadata.partition(":")[2])
+            except (TypeError, json.JSONDecodeError):
+                value = {}
+            if isinstance(value, dict):
+                headers.update({str(key): str(item) for key, item in value.items()})
+        elif metadata.startswith("#EXTVLCOPT:"):
+            option = metadata.partition(":")[2]
+            key, separator, value = option.partition("=")
+            if separator:
+                normalized = key.strip().lower()
+                if normalized == "http-user-agent":
+                    headers["User-Agent"] = value.strip()
+                elif normalized in ("http-referrer", "http-referer"):
+                    headers["Referer"] = value.strip()
+                elif normalized == "http-cookie":
+                    headers["Cookie"] = value.strip()
+                elif normalized == "http-origin":
+                    headers["Origin"] = value.strip()
+
+    raw_url = row[3][-1] if row[3] else ""
+    _, marker, options = raw_url.partition("|")
+    if marker:
+        for key, value in urllib.parse.parse_qsl(options, keep_blank_values=True):
+            normalized = key.strip().lower()
+            if normalized in ("user-agent", "ua"):
+                headers["User-Agent"] = value
+            elif normalized in ("referer", "referrer"):
+                headers["Referer"] = value
+            elif normalized == "cookie":
+                headers["Cookie"] = value
+    return headers
+
+
+def probe_stream(url: str, headers: dict[str, str] | None = None) -> tuple[bool, int]:
     started = time.monotonic()
-    rows: dict[str, tuple[str, str, str, list[str]]] = {}
-    retained = 0
-    failed_children = 0
     try:
-        existing = (OUTPUT / previous_name).read_text(encoding="utf-8")
-        for name, group, info, metadata in parse_playlist(existing, "last-good"):
-            key = re.sub(r"[^a-z0-9]+", "", name.casefold())
-            if key and key not in rows:
-                rows[key] = (name, group, info, metadata)
-                retained += 1
+        body, content_type = fetch_probe(url, headers=headers)
+        text = body.decode("utf-8", errors="ignore").lstrip("\ufeff \r\n\t")
+        if not text.startswith("#EXTM3U"):
+            return media_segment_valid(body, content_type), int((time.monotonic() - started) * 1000)
+        lines = [line.strip() for line in text.splitlines() if line.strip()]
+        if not any(line.startswith("#EXT-X-") for line in lines):
+            return False, int((time.monotonic() - started) * 1000)
+        child_url = ""
+        for index, line in enumerate(lines):
+            if line.startswith("#EXT-X-STREAM-INF:"):
+                child_url = next((candidate for candidate in lines[index + 1:]
+                                  if not candidate.startswith("#")), "")
+                break
+        if not child_url:
+            child_url = next((line for line in lines if not line.startswith("#")), "")
+        if not child_url:
+            return False, int((time.monotonic() - started) * 1000)
+        child_url = urllib.parse.urljoin(url, child_url)
+        child_body, child_type = fetch_probe(child_url, headers=headers)
+        child_text = child_body.decode("utf-8", errors="ignore").lstrip("\ufeff \r\n\t")
+        if not child_text.startswith("#EXTM3U"):
+            return media_segment_valid(child_body, child_type), int((time.monotonic() - started) * 1000)
+        child_lines = [line.strip() for line in child_text.splitlines() if line.strip()]
+        if not any(line.startswith("#EXT-X-") for line in child_lines):
+            return False, int((time.monotonic() - started) * 1000)
+        segment = next((line for line in child_lines if not line.startswith("#")), "")
+        if not segment:
+            return False, int((time.monotonic() - started) * 1000)
+        segment_url = urllib.parse.urljoin(child_url, segment)
+        segment_body, segment_type = fetch_probe(segment_url, 64 * 1024, headers=headers)
+        return media_segment_valid(segment_body, segment_type), int((time.monotonic() - started) * 1000)
     except Exception:
-        pass
+        return False, int((time.monotonic() - started) * 1000)
+
+
+def probe_routes(rows: list[tuple[str, str, str, list[str]]],
+                 label: str) -> tuple[dict[str, tuple[bool, int]], list[tuple[str, bool, int]]]:
+    """Probe a batch concurrently while emitting bounded progress updates."""
+    if not rows:
+        return {}, []
+    measured_by_url: dict[str, tuple[bool, int]] = {}
+    checks = []
+    completed = 0
+    with concurrent.futures.ThreadPoolExecutor(max_workers=32) as pool:
+        jobs = {
+            pool.submit(probe_stream, stream_url(row), probe_headers(row)): row
+            for row in rows
+        }
+        for future in concurrent.futures.as_completed(jobs):
+            row = jobs[future]
+            url = stream_url(row)
+            try:
+                valid, elapsed = future.result()
+            except Exception:
+                valid, elapsed = False, PROBE_TIMEOUT_SECONDS * 1000
+            measured_by_url[url] = (valid, elapsed)
+            checks.append((url, valid, elapsed))
+            completed += 1
+            if completed % 250 == 0 or completed == len(rows):
+                log("probe", "", f"{label} {completed}/{len(rows)} completed")
+    return measured_by_url, checks
+
+
+def select_playlist_routes(rows: list[tuple[str, str, str, list[str]]],
+                           probe_results: dict[str, tuple[bool, int]],
+                           max_routes: int,
+                           max_per_channel: int) -> list[tuple[str, str, str, list[str]]]:
+    ranked = []
+    seen = set()
+    for row in rows:
+        url = stream_url(row)
+        identity = (channel_key(row), url)
+        if not url or identity in seen:
+            continue
+        seen.add(identity)
+        valid, elapsed = probe_results.get(url, (False, PROBE_TIMEOUT_SECONDS * 1000))
+        if valid:
+            ranked.append((elapsed, row))
+    ranked.sort(key=lambda item: (item[0], channel_key(item[1]), stream_url(item[1])))
+    result = []
+    per_channel: dict[str, int] = {}
+    for _, row in ranked:
+        identity = channel_key(row)
+        count = per_channel.get(identity, 0)
+        if count >= max_per_channel:
+            continue
+        result.append(row)
+        per_channel[identity] = count + 1
+        if len(result) >= max_routes:
+            break
+    return result
+
+
+def cap_playlist_snapshot(text: str, max_routes: int,
+                          max_per_channel: int) -> list[str]:
+    """Migrate a last-good snapshot to current structural caps without probing it."""
+    rows = parse_playlist(text, "last-good")
+    selected = []
+    seen = set()
+    per_channel: dict[str, int] = {}
+    for row in rows:
+        channel = channel_key(row)
+        url = stream_url(row)
+        identity = (channel, url)
+        if not channel or not url or identity in seen:
+            continue
+        seen.add(identity)
+        if per_channel.get(channel, 0) >= max_per_channel:
+            continue
+        selected.append(row)
+        per_channel[channel] = per_channel.get(channel, 0) + 1
+        if len(selected) >= max_routes:
+            break
+    output = ["#EXTM3U"]
+    for _, group, info, metadata in selected:
+        if "group-title=" not in info:
+            info = info.replace(",", f' group-title="{group}",', 1)
+        output.append(info)
+        output.extend(metadata)
+    return output
+
+
+def mark_probe_latency(row: tuple[str, str, str, list[str]], elapsed: int
+                       ) -> tuple[str, str, str, list[str]]:
+    """Expose the server's measured response time as a harmless M3U attribute."""
+    name, group, info, metadata = row
+    if not info.startswith("#EXTINF:") or "xmintv-probe-ms=" in info:
+        return row
+    comma = info.find(",")
+    if comma < 0:
+        return row
+    info = f'{info[:comma]} xmintv-probe-ms="{max(0, elapsed)}"{info[comma:]}'
+    return name, group, info, metadata
+
+
+def collect_playlists(urls: list[str], max_bytes: int, child_limit: int,
+                      previous_name: str, max_routes: int = PLAYLIST_MAX_ROUTES,
+                      min_routes: int = PLAYLIST_MIN_ROUTES,
+                      max_per_channel: int = MAX_ROUTES_PER_CHANNEL,
+                      max_probe_routes: int = MAX_PROBE_ROUTES) -> tuple[list[str], dict]:
+    started = time.monotonic()
+    previous_rows: dict[tuple[str, str], tuple[str, str, str, list[str]]] = {}
+    existing_snapshot = (OUTPUT / previous_name).is_file()
+    if existing_snapshot:
+        try:
+            for row in parse_playlist((OUTPUT / previous_name).read_text(encoding="utf-8"), "last-good"):
+                key = (channel_key(row), stream_url(row))
+                if all(key) and key not in previous_rows:
+                    previous_rows[key] = row
+        except Exception as error:
+            log("playlist", previous_name, f"last-good parse failed: {type(error).__name__}")
+
+    # Verify the complete existing snapshot first. The configured budget then
+    # applies to newly discovered candidates, so fresh routes cannot evict old
+    # routes before those old routes have actually been rechecked.
+    old_results, health_checks = probe_routes(list(previous_rows.values()), "last-good")
+    previous_valid = sum(1 for valid, _ in old_results.values() if valid)
+
+    rows = dict(previous_rows)
+    failed_children = 0
     failed = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
         jobs = {pool.submit(load_playlist_feed, url, max_bytes, child_limit): url for url in urls}
@@ -352,40 +722,70 @@ def collect_playlists(urls: list[str], max_bytes: int, child_limit: int,
             try:
                 parsed, _, child_failures = future.result()
                 failed_children += child_failures
-                for name, group, info, metadata in parsed:
-                    key = re.sub(r"[^a-z0-9]+", "", name.casefold())
-                    if not key:
-                        continue
-                    previous = rows.get(key)
-                    if previous is None:
-                        rows[key] = (name, group, info, metadata)
-                    elif metadata[-1] not in previous[3]:
-                        # The player parser accepts repeated EXTINF records for the
-                        # same channel, preserving alternate upstream routes.
-                        duplicate_key = f"{key}:{hashlib.sha256(metadata[-1].encode()).hexdigest()[:8]}"
-                        rows[duplicate_key] = (name, group, info, metadata)
+                for row in parsed:
+                    key = (channel_key(row), stream_url(row))
+                    if all(key):
+                        rows.setdefault(key, row)
                 log("playlist", url, f"ok channels={len(parsed)}")
             except Exception as error:
                 failed.append(url)
                 log("playlist", url, f"failed: {type(error).__name__}: {error}")
-    if not rows:
-        raise RuntimeError("playlist update produced no valid channels")
+    fresh_rows = [
+        row for key, row in rows.items()
+        if key not in previous_rows
+    ]
+    fresh_budget = max(0, max_probe_routes - len(previous_rows))
+    if len(fresh_rows) > fresh_budget:
+        fresh_rows = fresh_rows[:fresh_budget]
+    fresh_results, fresh_checks = probe_routes(fresh_rows, "new-candidates")
+    health_checks.extend(fresh_checks)
+    probe_results = {**old_results, **fresh_results}
+    update_health_state(
+        previous_name.removesuffix(".m3u"),
+        health_checks,
+    )
+    candidates = list(previous_rows.values()) + fresh_rows
+    selected = select_playlist_routes(candidates, probe_results, max_routes, max_per_channel)
+    status = {
+        "updatedAt": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "candidateRoutes": len(candidates),
+        "previousRoutes": len(previous_rows),
+        "previousAvailableRoutes": previous_valid,
+        "freshCandidates": len(rows) - len(previous_rows),
+        "freshProbedRoutes": len(fresh_rows),
+        "freshAvailableRoutes": sum(1 for valid, _ in fresh_results.values() if valid),
+        "freshProbeSkippedByBudget": max(0, len(rows) - len(previous_rows) - len(fresh_rows)),
+        "channelRoutes": len(selected),
+        "channels": len({channel_key(row) for row in selected}),
+        "retainedLastGoodCandidates": len(previous_rows),
+        "retiredOrReplacedPreviousRoutes": max(0, len(previous_rows) - previous_valid),
+        "minimumRequired": min_routes,
+        "maximumAllowed": max_routes,
+        "maximumRoutesPerChannel": max_per_channel,
+        "feedCount": len(urls),
+        "failedFeeds": len(failed) + failed_children,
+        "elapsedMs": int((time.monotonic() - started) * 1000),
+    }
+    if len(selected) < min_routes:
+        raise RuntimeError(
+            f"{previous_name} validated route count {len(selected)} is below minimum {min_routes}; "
+            f"previousRoutes={len(previous_rows)}, previousAvailableRoutes={previous_valid}, "
+            f"freshCandidates={status['freshCandidates']}, freshProbedRoutes={len(fresh_rows)}, "
+            f"freshAvailableRoutes={status['freshAvailableRoutes']}, "
+            f"freshProbeSkippedByBudget={status['freshProbeSkippedByBudget']}, "
+            f"feedCount={len(urls)}, failedFeeds={len(failed) + failed_children}; keeping last-good"
+        )
     output = ["#EXTM3U"]
-    for name, group, info, metadata in rows.values():
+    for row in selected:
+        name, group, info, metadata = mark_probe_latency(
+            row, probe_results.get(stream_url(row), (False, -1))[1]
+        )
         # Ensure a source's group metadata is present without changing the rest of
         # its EXTINF attributes.
         if "group-title=" not in info:
             info = info.replace(",", f' group-title="{group}",', 1)
         output.append(info)
         output.extend(metadata)
-    status = {
-        "updatedAt": dt.datetime.now(dt.timezone.utc).isoformat(),
-        "channelRoutes": len(rows),
-        "retainedLastGood": retained,
-        "feedCount": len(urls),
-        "failedFeeds": len(failed) + failed_children,
-        "elapsedMs": int((time.monotonic() - started) * 1000),
-    }
     return output, status
 
 
@@ -408,27 +808,57 @@ def main() -> int:
     max_bytes = int(config.get("maxBytes", 4 * 1024 * 1024))
     depth = int(config.get("maxCatalogDepth", 2))
     children = int(config.get("maxCatalogChildren", 24))
+    limits = config.get("limits", {}) if isinstance(config.get("limits"), dict) else {}
+    vod_max = max(1, min(500, int(limits.get("vodMaxSites", VOD_MAX_SITES))))
+    vod_min = max(1, min(vod_max, int(limits.get("vodMinSites", VOD_MIN_SITES))))
+    tv_max = max(1, min(3000, int(limits.get("televisionMaxRoutes", PLAYLIST_MAX_ROUTES))))
+    tv_min = max(1, min(tv_max, int(limits.get("televisionMinRoutes", PLAYLIST_MIN_ROUTES))))
+    live_max = max(1, min(3000, int(limits.get("liveMaxRoutes", PLAYLIST_MAX_ROUTES))))
+    live_min = max(1, min(live_max, int(limits.get("liveMinRoutes", PLAYLIST_MIN_ROUTES))))
+    per_channel = max(1, min(5, int(limits.get("maxRoutesPerChannel", MAX_ROUTES_PER_CHANNEL))))
+    max_probe_routes = max(1, min(MAX_PROBE_ROUTES, int(limits.get("maxProbeRoutes", MAX_PROBE_ROUTES))))
     results = {}
     errors = {}
     try:
-        vod, status = collect_vod(config, max_bytes, depth, children)
+        vod, status = collect_vod(config, max_bytes, depth, children, limits)
         publish("vod.json", vod)
         results["vod"] = status
     except Exception as error:
         errors["vod"] = f"{type(error).__name__}: {error}"
         log("vod", "", errors["vod"])
-    for name, field in (("television.m3u", "televisionFeeds"), ("live.m3u", "liveFeeds")):
+    playlist_policy = (
+        ("television.m3u", "televisionFeeds", tv_max, tv_min),
+        ("live.m3u", "liveFeeds", live_max, live_min),
+    )
+    for name, field, route_limit, route_floor in playlist_policy:
         try:
             feeds = [str(url) for url in config.get(field, []) if isinstance(url, str)]
-            playlist, status = collect_playlists(feeds, max_bytes, children, name)
+            playlist, status = collect_playlists(
+                feeds, max_bytes, children, name, route_limit, route_floor,
+                per_channel, max_probe_routes,
+            )
             atomic_write(OUTPUT / name, ("\n".join(playlist) + "\n").encode("utf-8"))
             results[name.removesuffix(".m3u")] = status
         except Exception as error:
             errors[name.removesuffix(".m3u")] = f"{type(error).__name__}: {error}"
             log(name, "", errors[name.removesuffix(".m3u")])
-    if not results:
-        print("All source groups failed; output snapshots were left untouched.", file=sys.stderr)
-        return 1
+            # A last-good file can predate the current route caps. Keep its
+            # surviving routes, but migrate its shape before publishing/serving.
+            previous = OUTPUT / name
+            try:
+                if previous.is_file():
+                    existing = previous.read_text(encoding="utf-8")
+                    capped = cap_playlist_snapshot(existing, route_limit, per_channel)
+                    atomic_write(previous, ("\n".join(capped) + "\n").encode("utf-8"))
+            except Exception as migration_error:
+                log(name, "", f"last-good cap migration failed: {type(migration_error).__name__}")
+    # Persist health transitions even if every category failed its publication
+    # floor; last-good catalogs remain untouched in that case.
+    try:
+        health = read_health_state()
+        publish("health-state.json", health)
+    except Exception as error:
+        log("health", "", f"state save failed: {type(error).__name__}: {error}")
     report = {
         "updatedAt": dt.datetime.now(dt.timezone.utc).isoformat(),
         "results": results,
@@ -436,6 +866,12 @@ def main() -> int:
     }
     publish("status.json", report)
     print(json.dumps(report, ensure_ascii=False, indent=2))
+    if not results:
+        required = ("vod.json", "television.m3u", "live.m3u")
+        if not all((OUTPUT / name).is_file() for name in required):
+            print("All source groups failed and no complete last-good set exists.", file=sys.stderr)
+            return 1
+        print("All groups kept their last-good snapshots; health and failure status were updated.")
     return 0
 
 
