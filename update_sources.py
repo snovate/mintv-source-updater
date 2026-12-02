@@ -500,6 +500,8 @@ def stream_url(row: tuple[str, str, str, list[str]]) -> str:
 
 def playlist_origin(source: str) -> str:
     """Make a stable origin label without copying feed query tokens into output."""
+    if source == "last-good":
+        return "last-good"
     try:
         parsed = urllib.parse.urlsplit(source)
         host = parsed.hostname or ""
