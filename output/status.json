@@ -1,30 +1,57 @@
 {
-  "updatedAt": "2026-12-01T14:31:22.512225+00:00",
+  "updatedAt": "2026-12-02T03:45:42.274782+00:00",
   "results": {
     "vod": {
-      "updatedAt": "2026-12-01T14:30:45.203585+00:00",
-      "sourceCount": 172,
-      "retainedLastGood": 172,
-      "respondingApis": 142,
+      "updatedAt": "2026-12-02T03:36:24.932725+00:00",
+      "candidateCount": 172,
+      "sourceCount": 140,
+      "retainedLastGoodCandidates": 172,
+      "respondingApis": 140,
+      "minimumRequired": 100,
+      "maximumAllowed": 500,
       "feedCount": 3,
       "failedFeeds": 0,
-      "elapsedMs": 6674
+      "elapsedMs": 5593
     },
     "television": {
-      "updatedAt": "2026-12-01T14:31:07.014857+00:00",
-      "channelRoutes": 2961,
-      "retainedLastGood": 1690,
+      "updatedAt": "2026-12-02T03:41:34.507976+00:00",
+      "candidateRoutes": 4620,
+      "previousRoutes": 2898,
+      "previousAvailableRoutes": 881,
+      "freshCandidates": 1722,
+      "freshProbedRoutes": 1722,
+      "freshAvailableRoutes": 953,
+      "freshProbeSkippedByBudget": 0,
+      "channelRoutes": 1840,
+      "channels": 1671,
+      "retainedLastGoodCandidates": 2898,
+      "retiredOrReplacedPreviousRoutes": 2017,
+      "minimumRequired": 1000,
+      "maximumAllowed": 3000,
+      "maximumRoutesPerChannel": 5,
       "feedCount": 7,
       "failedFeeds": 14,
-      "elapsedMs": 21808
+      "elapsedMs": 309577
     },
     "live": {
-      "updatedAt": "2026-12-01T14:31:22.510382+00:00",
-      "channelRoutes": 2264,
-      "retainedLastGood": 1431,
+      "updatedAt": "2026-12-02T03:45:42.217423+00:00",
+      "candidateRoutes": 3963,
+      "previousRoutes": 2264,
+      "previousAvailableRoutes": 804,
+      "freshCandidates": 1699,
+      "freshProbedRoutes": 1699,
+      "freshAvailableRoutes": 951,
+      "freshProbeSkippedByBudget": 0,
+      "channelRoutes": 1763,
+      "channels": 1603,
+      "retainedLastGoodCandidates": 2264,
+      "retiredOrReplacedPreviousRoutes": 1460,
+      "minimumRequired": 1000,
+      "maximumAllowed": 3000,
+      "maximumRoutesPerChannel": 5,
       "feedCount": 6,
       "failedFeeds": 15,
-      "elapsedMs": 15491
+      "elapsedMs": 247701
     }
   },
   "errors": {}
