@@ -162,7 +162,7 @@ class SourceUpdaterTests(unittest.TestCase):
     def test_probe_stream_requires_a_readable_media_segment(self):
         manifest = (
             b"#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:6\n"
-            b"#EXTINF:6,\nsegment.ts\n#EXT-X-ENDLIST\n"
+            b"#EXTINF:6,\nsegment.ts\n#EXTINF:6,\nsegment2.ts\n#EXT-X-ENDLIST\n"
         )
         transport_stream = bytes([0x47]) + bytes(187) + bytes([0x47]) + bytes(188)
         seen_headers = []
@@ -180,7 +180,7 @@ class SourceUpdaterTests(unittest.TestCase):
                 "https://media.example/live.m3u8", {"User-Agent": "TVBox/1"}
             )
         self.assertTrue(valid)
-        self.assertEqual([{"User-Agent": "TVBox/1"}] * 2, seen_headers)
+        self.assertEqual([{"User-Agent": "TVBox/1"}] * 3, seen_headers)
 
         with mock.patch.object(UPDATER, "public_http_url", return_value=True), \
                 mock.patch.object(UPDATER, "validate_public_resolution"), \
@@ -190,6 +190,21 @@ class SourceUpdaterTests(unittest.TestCase):
                 ):
             valid, _ = UPDATER.probe_stream("https://media.example/segment.ts")
         self.assertFalse(valid)
+
+    def test_m3u_routes_keep_safe_origin_and_publish_probe_claim_separately(self):
+        rows = UPDATER.parse_playlist(
+            '#EXTM3U\n#EXTINF:-1 tvg-id="cctv1" '
+            'xmintv-origin="spoofed/source" xmintv-identity-state="confirmed",CCTV-1\n'
+            'https://media.example/cctv1.m3u8\n',
+            "https://raw.githubusercontent.com/example/repo/main/list.m3u?token=secret",
+        )
+        self.assertIn('xmintv-origin="raw.githubusercontent.com/example/repo"', rows[0][2])
+        self.assertNotIn("spoofed", rows[0][2])
+        self.assertNotIn("token", rows[0][2])
+        marked = UPDATER.mark_probe_state(rows[0], "television")
+        self.assertIn('xmintv-probe-state="media-readable"', marked[2])
+        self.assertIn('xmintv-identity-state="pending"', marked[2])
+        self.assertNotIn('xmintv-identity-state="confirmed"', marked[2])
 
     def test_probe_stream_rejects_recorded_mp4_as_a_live_route(self):
         with mock.patch.object(UPDATER, "fetch_probe",

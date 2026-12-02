@@ -403,6 +403,14 @@ def parse_playlist(text: str, source: str) -> list[tuple[str, str, str, list[str
             if stream and name and not ADULT.search(name):
                 match = re.search(r'(?:^|\s)group-title="([^"]*)"', extinf)
                 row_group = title_group(match.group(1)) if match else group
+                if source == "last-good":
+                    extinf = set_extinf_attribute(
+                        extinf, "xmintv-origin", playlist_origin(source)
+                    )
+                else:
+                    extinf = replace_extinf_attribute(
+                        extinf, "xmintv-origin", playlist_origin(source)
+                    )
                 rows.append((name[:120], row_group, extinf, metadata + [stream]))
             extinf = ""
             metadata = []
@@ -418,6 +426,14 @@ def parse_playlist(text: str, source: str) -> list[tuple[str, str, str, list[str
                 stream = safe_stream(value)
                 if stream:
                     info = f'#EXTINF:-1 group-title="{group}",{name.strip()}'
+                    if source == "last-good":
+                        info = set_extinf_attribute(
+                            info, "xmintv-origin", playlist_origin(source)
+                        )
+                    else:
+                        info = replace_extinf_attribute(
+                            info, "xmintv-origin", playlist_origin(source)
+                        )
                     rows.append((name.strip()[:120], group, info, [stream]))
     return rows
 
@@ -480,6 +496,47 @@ def channel_key(row: tuple[str, str, str, list[str]]) -> str:
 def stream_url(row: tuple[str, str, str, list[str]]) -> str:
     value = row[3][-1] if row[3] else ""
     return value.split("|", 1)[0].split("$", 1)[0].strip()
+
+
+def playlist_origin(source: str) -> str:
+    """Make a stable origin label without copying feed query tokens into output."""
+    try:
+        parsed = urllib.parse.urlsplit(source)
+        host = parsed.hostname or ""
+        path = [part for part in parsed.path.split("/") if part]
+        if host == "raw.githubusercontent.com" and len(path) >= 2:
+            suffix = "/".join(path[:2])
+        elif host.endswith("jsdelivr.net") and len(path) >= 3 and path[0] == "gh":
+            suffix = "/".join(path[1:3]).split("@", 1)[0]
+        else:
+            suffix = "/".join(path[-2:])
+        value = f"{host}/{suffix}" if suffix else host
+        return re.sub(r"[^A-Za-z0-9._:/-]", "_", value)[:120] or "unknown"
+    except (TypeError, ValueError):
+        return "unknown"
+
+
+def set_extinf_attribute(info: str, name: str, value: str) -> str:
+    if not info.startswith("#EXTINF:") or not value:
+        return info
+    comma = info.find(",")
+    if comma < 0:
+        return info
+    prefix = info[:comma]
+    if re.search(rf'(?:^|\s){re.escape(name)}="[^"]*"', prefix, re.IGNORECASE):
+        return info
+    return f'{prefix} {name}="{value}"{info[comma:]}'
+
+
+def replace_extinf_attribute(info: str, name: str, value: str) -> str:
+    if not info.startswith("#EXTINF:") or not value:
+        return info
+    comma = info.find(",")
+    if comma < 0:
+        return info
+    prefix = re.sub(rf'\s+{re.escape(name)}="[^"]*"', "", info[:comma],
+                    flags=re.IGNORECASE)
+    return f'{prefix} {name}="{value}"{info[comma:]}'
 
 
 def route_allowed(row: tuple[str, str, str, list[str]], kind: str) -> bool:
@@ -611,30 +668,34 @@ def probe_stream(url: str, headers: dict[str, str] | None = None) -> tuple[bool,
         lines = [line.strip() for line in text.splitlines() if line.strip()]
         if not any(line.startswith("#EXT-X-") for line in lines):
             return False, int((time.monotonic() - started) * 1000)
-        child_url = ""
+        child_url = url
+        child_lines = lines
+        variant = ""
         for index, line in enumerate(lines):
             if line.startswith("#EXT-X-STREAM-INF:"):
-                child_url = next((candidate for candidate in lines[index + 1:]
-                                  if not candidate.startswith("#")), "")
+                variant = next((candidate for candidate in lines[index + 1:]
+                                if not candidate.startswith("#")), "")
                 break
-        if not child_url:
-            child_url = next((line for line in lines if not line.startswith("#")), "")
-        if not child_url:
-            return False, int((time.monotonic() - started) * 1000)
-        child_url = urllib.parse.urljoin(url, child_url)
-        child_body, child_type = fetch_probe(child_url, headers=headers)
-        child_text = child_body.decode("utf-8", errors="ignore").lstrip("\ufeff \r\n\t")
-        if not child_text.startswith("#EXTM3U"):
-            return media_segment_valid(child_body, child_type), int((time.monotonic() - started) * 1000)
-        child_lines = [line.strip() for line in child_text.splitlines() if line.strip()]
+        if variant:
+            child_url = urllib.parse.urljoin(url, variant)
+            child_body, child_type = fetch_probe(child_url, headers=headers)
+            child_text = child_body.decode("utf-8", errors="ignore").lstrip("\ufeff \r\n\t")
+            if not child_text.startswith("#EXTM3U"):
+                return media_segment_valid(child_body, child_type), int((time.monotonic() - started) * 1000)
+            child_lines = [line.strip() for line in child_text.splitlines() if line.strip()]
         if not any(line.startswith("#EXT-X-") for line in child_lines):
             return False, int((time.monotonic() - started) * 1000)
-        segment = next((line for line in child_lines if not line.startswith("#")), "")
-        if not segment:
+        segments = [line for line in child_lines if not line.startswith("#")][:2]
+        if not segments:
             return False, int((time.monotonic() - started) * 1000)
-        segment_url = urllib.parse.urljoin(child_url, segment)
-        segment_body, segment_type = fetch_probe(segment_url, 64 * 1024, headers=headers)
-        return media_segment_valid(segment_body, segment_type), int((time.monotonic() - started) * 1000)
+        # A second segment catches playlists that are readable but already stale
+        # or failing at the next media request.
+        for segment in segments:
+            segment_url = urllib.parse.urljoin(child_url, segment)
+            segment_body, segment_type = fetch_probe(segment_url, 64 * 1024, headers=headers)
+            if not media_segment_valid(segment_body, segment_type):
+                return False, int((time.monotonic() - started) * 1000)
+        return True, int((time.monotonic() - started) * 1000)
     except Exception:
         return False, int((time.monotonic() - started) * 1000)
 
@@ -743,6 +804,16 @@ def mark_probe_latency(row: tuple[str, str, str, list[str]], elapsed: int
     return name, group, info, metadata
 
 
+def mark_probe_state(row: tuple[str, str, str, list[str]], kind: str
+                     ) -> tuple[str, str, str, list[str]]:
+    """Expose the server check level separately from semantic identity proof."""
+    name, group, info, metadata = row
+    info = replace_extinf_attribute(info, "xmintv-probe-state", "media-readable")
+    if kind == "television":
+        info = replace_extinf_attribute(info, "xmintv-identity-state", "pending")
+    return name, group, info, metadata
+
+
 def collect_playlists(urls: list[str], max_bytes: int, child_limit: int,
                       previous_name: str, max_routes: int = PLAYLIST_MAX_ROUTES,
                       min_routes: int = PLAYLIST_MIN_ROUTES,
@@ -845,6 +916,9 @@ def collect_playlists(urls: list[str], max_bytes: int, child_limit: int,
     for row in selected:
         name, group, info, metadata = mark_probe_latency(
             row, probe_results.get(stream_url(row), (False, -1))[1]
+        )
+        name, group, info, metadata = mark_probe_state(
+            (name, group, info, metadata), kind
         )
         # Ensure a source's group metadata is present without changing the rest of
         # its EXTINF attributes.
