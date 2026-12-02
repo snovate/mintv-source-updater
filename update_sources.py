@@ -56,7 +56,8 @@ TELEVISION_HINT = re.compile(
     re.IGNORECASE,
 )
 NON_LIVE_GROUP = re.compile(
-    r"(?:歌星金曲|dj音乐|历年春晚|电影|影视|电视剧|动漫|点播|合集|mv)",
+    r"(?:歌星金曲|dj音乐|历年春晚|电影|影视|电视剧|动漫|点播|合集|mv|"
+    r"演唱会|歌曲|音乐|music|movies|lifestyle|travel|religious)",
     re.IGNORECASE,
 )
 
@@ -489,7 +490,12 @@ def route_allowed(row: tuple[str, str, str, list[str]], kind: str) -> bool:
         return False
     label = f"{name} {group} {row[2]}"
     if kind == "television":
-        return bool(TELEVISION_HINT.search(label))
+        # Television feeds also contain legitimate regional stations with generic
+        # names/groups. Keep those when they are not clearly VOD/music/program
+        # recordings; obvious CCTV/satellite/local stations pass via the hint.
+        return bool(TELEVISION_HINT.search(label)) or not NON_LIVE_GROUP.search(
+            f"{name} {group}"
+        )
     if kind == "live":
         return not TELEVISION_HINT.search(label) and not NON_LIVE_GROUP.search(group)
     return True
@@ -902,18 +908,8 @@ def main() -> int:
         except Exception as error:
             errors[name.removesuffix(".m3u")] = f"{type(error).__name__}: {error}"
             log(name, "", errors[name.removesuffix(".m3u")])
-            # A last-good file can predate the current route caps. Keep its
-            # surviving routes, but migrate its shape before publishing/serving.
-            previous = OUTPUT / name
-            try:
-                if previous.is_file():
-                    existing = previous.read_text(encoding="utf-8")
-                    capped = cap_playlist_snapshot(
-                        existing, route_limit, per_channel, kind
-                    )
-                    atomic_write(previous, ("\n".join(capped) + "\n").encode("utf-8"))
-            except Exception as migration_error:
-                log(name, "", f"last-good cap migration failed: {type(migration_error).__name__}")
+            # Validation failure must never mutate the last-good snapshot. In
+            # particular, do not publish a partial category-filtered migration.
     # Persist health transitions even if every category failed its publication
     # floor; last-good catalogs remain untouched in that case.
     try:

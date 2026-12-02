@@ -62,6 +62,12 @@ class SourceUpdaterTests(unittest.TestCase):
         )
         self.assertTrue(UPDATER.route_allowed(cctv, "television"))
         self.assertTrue(UPDATER.route_allowed(local_tv, "television"))
+        self.assertTrue(UPDATER.route_allowed(
+            ("Local channel", "General",
+             '#EXTINF:-1 group-title="General",Local channel',
+             ["https://media.example/local.m3u8"]),
+            "television",
+        ))
         self.assertFalse(UPDATER.route_allowed(recorded_music, "television"))
         self.assertFalse(UPDATER.route_allowed(cctv, "live"))
         self.assertFalse(UPDATER.route_allowed(recorded_music, "live"))
