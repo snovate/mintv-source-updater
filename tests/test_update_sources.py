@@ -128,6 +128,17 @@ class SourceUpdaterTests(unittest.TestCase):
         )
         self.assertEqual([], selected)
 
+    def test_probe_latency_marker_replaces_stale_measurement(self):
+        row = (
+            "CCTV-1 综合",
+            "央视",
+            '#EXTINF:-1 group-title="央视" xmintv-probe-ms="9000",CCTV-1 综合',
+            ["https://media.example/cctv1.m3u8"],
+        )
+        updated = UPDATER.mark_probe_latency(row, 125)
+        self.assertIn('xmintv-probe-ms="125"', updated[2])
+        self.assertNotIn('xmintv-probe-ms="9000"', updated[2])
+
     def test_probe_headers_reads_tvbox_and_extvlcopt_metadata(self):
         row = (
             "CCTV-1 综合",

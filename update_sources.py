@@ -730,13 +730,15 @@ def cap_playlist_snapshot(text: str, max_routes: int,
 
 def mark_probe_latency(row: tuple[str, str, str, list[str]], elapsed: int
                        ) -> tuple[str, str, str, list[str]]:
-    """Expose the server's measured response time as a harmless M3U attribute."""
+    """Expose this run's measured response time as a harmless M3U attribute."""
     name, group, info, metadata = row
-    if not info.startswith("#EXTINF:") or "xmintv-probe-ms=" in info:
+    if not info.startswith("#EXTINF:"):
         return row
     comma = info.find(",")
     if comma < 0:
         return row
+    info = re.sub(r'\s+xmintv-probe-ms="\d+"', "", info[:comma]) + info[comma:]
+    comma = info.find(",")
     info = f'{info[:comma]} xmintv-probe-ms="{max(0, elapsed)}"{info[comma:]}'
     return name, group, info, metadata
 
