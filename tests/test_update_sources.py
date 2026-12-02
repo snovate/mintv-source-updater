@@ -39,6 +39,57 @@ class SourceUpdaterTests(unittest.TestCase):
         self.assertEqual("央视", rows[0][1])
         self.assertEqual("https://media.example/cctv1.m3u8", rows[0][3][-1])
 
+    def test_routes_are_filtered_by_business_kind_before_probe(self):
+        cctv = (
+            "CCTV-1 综合", "央视",
+            '#EXTINF:-1 tvg-id="cctv1",CCTV-1 综合',
+            ["https://media.example/cctv1.m3u8"],
+        )
+        local_tv = (
+            "武汉新闻综合", "地方台",
+            '#EXTINF:-1 group-title="地方台",武汉新闻综合',
+            ["https://media.example/wuhan.m3u8"],
+        )
+        recorded_music = (
+            "摩登兄弟探清水河", "歌星金曲",
+            '#EXTINF:-1 group-title="歌星金曲",摩登兄弟探清水河',
+            ["https://media.example/song.mp4"],
+        )
+        game_live = (
+            "游戏直播间", "斗鱼",
+            '#EXTINF:-1 group-title="斗鱼",游戏直播间',
+            ["https://media.example/room.m3u8"],
+        )
+        self.assertTrue(UPDATER.route_allowed(cctv, "television"))
+        self.assertTrue(UPDATER.route_allowed(local_tv, "television"))
+        self.assertFalse(UPDATER.route_allowed(recorded_music, "television"))
+        self.assertFalse(UPDATER.route_allowed(cctv, "live"))
+        self.assertFalse(UPDATER.route_allowed(recorded_music, "live"))
+        self.assertTrue(UPDATER.route_allowed(game_live, "live"))
+
+    def test_tvbox_relative_live_profiles_resolve_and_filter(self):
+        config = {
+            "lives": [
+                {"name": "Huya", "url": "./lib/huyayqk.m3u"},
+                {"name": "Douyu", "url": "./lib/douyuyqk.m3u"},
+                {"name": "IPTV", "url": "./lib/iptv.m3u"},
+                {"name": "Local", "url": "http://127.0.0.1:9978/list.m3u"},
+            ]
+        }
+        rows = UPDATER.playlist_urls(
+            config,
+            10,
+            "https://cdn.example/repo/config.json",
+            "(?:huyayqk|douyuyqk|douyu|huya)",
+        )
+        self.assertEqual(
+            [
+                ("https://cdn.example/repo/lib/huyayqk.m3u", ""),
+                ("https://cdn.example/repo/lib/douyuyqk.m3u", ""),
+            ],
+            rows,
+        )
+
     def test_vod_probe_requires_a_recognizable_nonempty_cms_response(self):
         self.assertTrue(UPDATER.valid_cms_response(
             b'{"code":1,"list":[{"vod_id":"1","vod_name":"Demo"}]}'
@@ -121,6 +172,15 @@ class SourceUpdaterTests(unittest.TestCase):
                     return_value=(b"<html>upstream error</html>", "application/octet-stream"),
                 ):
             valid, _ = UPDATER.probe_stream("https://media.example/segment.ts")
+        self.assertFalse(valid)
+
+    def test_probe_stream_rejects_recorded_mp4_as_a_live_route(self):
+        with mock.patch.object(UPDATER, "fetch_probe",
+                               return_value=(b"\x00\x00\x00\x18ftypisom", "video/mp4")) as fetch_probe:
+            valid, _ = UPDATER.probe_stream("https://media.example/recording.mp4")
+            self.assertFalse(valid)
+            fetch_probe.assert_not_called()
+            valid, _ = UPDATER.probe_stream("https://media.example/live.m3u8")
         self.assertFalse(valid)
 
     def test_playlist_refresh_rechecks_old_routes_before_new_candidates(self):

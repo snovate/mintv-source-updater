@@ -42,6 +42,23 @@ ADULT = re.compile(
     re.IGNORECASE,
 )
 PLUGIN = re.compile(r"\.(?:jar|apk|dex|js)(?:[?#;]|$)", re.IGNORECASE)
+RECORDED_MEDIA = re.compile(
+    r"\.(?:mp4|m4v|mkv|avi|mov|wmv|webm)(?:$|[?#|])",
+    re.IGNORECASE,
+)
+TELEVISION_HINT = re.compile(
+    r"(?:\bcctv\s*[-+]?\s*\d{1,2}\b|\bcgtn\b|\bcetv\s*[-+]?\s*[1-4]\b|"
+    r"中国教育\s*[1-4]\s*台|卫视|电视台|电视频道|频道|"
+    r"(?:北京|上海|天津|重庆|广东|浙江|江苏|湖南|湖北|山东|河南|河北|安徽|江西|"
+    r"福建|四川|云南|贵州|广西|陕西|山西|辽宁|吉林|黑龙江|甘肃|青海|新疆|"
+    r"宁夏|海南|内蒙古|西藏|深圳|厦门|武汉|南京|杭州|成都|西安|青岛|大连|宁波)"
+    r"(?:综合|新闻|都市|生活|公共|文体|影视|少儿|经济|教育|科教|法治|财经|体育|农业))",
+    re.IGNORECASE,
+)
+NON_LIVE_GROUP = re.compile(
+    r"(?:歌星金曲|dj音乐|历年春晚|电影|影视|电视剧|动漫|点播|合集|mv)",
+    re.IGNORECASE,
+)
 
 
 def log(kind: str, url: str, message: str) -> None:
@@ -404,17 +421,22 @@ def parse_playlist(text: str, source: str) -> list[tuple[str, str, str, list[str
     return rows
 
 
-def playlist_urls(obj: dict, limit: int) -> list[tuple[str, str]]:
+def playlist_urls(obj: dict, limit: int, base_url: str = "",
+                  include_pattern: str = "") -> list[tuple[str, str]]:
     result = []
+    include = re.compile(include_pattern, re.IGNORECASE) if include_pattern else None
     lives = obj.get("lives", [])
     if not isinstance(lives, list):
         return result
     for row in lives:
         if not isinstance(row, dict):
             continue
-        url = str(row.get("url", "")).strip()
+        raw_url = str(row.get("url", "")).strip()
+        url = urllib.parse.urljoin(base_url, raw_url)
         parsed = urllib.parse.urlsplit(url)
-        if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username:
+        if not public_http_url(url) or parsed.username:
+            continue
+        if include and not include.search(raw_url + " " + url + " " + str(row.get("name", ""))):
             continue
         if not any(url == item[0] for item in result):
             result.append((url, str(row.get("ua", "")).strip()))
@@ -423,7 +445,8 @@ def playlist_urls(obj: dict, limit: int) -> list[tuple[str, str]]:
     return result
 
 
-def load_playlist_feed(url: str, max_bytes: int, child_limit: int
+def load_playlist_feed(url: str, max_bytes: int, child_limit: int,
+                       live_profile_pattern: str = ""
                        ) -> tuple[list[tuple[str, str, str, list[str]]], int, int]:
     body, _ = fetch(url, max_bytes)
     text = body.decode("utf-8-sig", errors="replace")
@@ -431,7 +454,9 @@ def load_playlist_feed(url: str, max_bytes: int, child_limit: int
         config = read_json(body)
         rows = []
         failed_children = 0
-        for child, user_agent in playlist_urls(config, child_limit):
+        for child, user_agent in playlist_urls(
+            config, child_limit, url, live_profile_pattern
+        ):
             try:
                 child_body, _ = fetch(child, max_bytes, user_agent)
                 rows.extend(parse_playlist(child_body.decode("utf-8-sig", errors="replace"), child))
@@ -454,6 +479,20 @@ def channel_key(row: tuple[str, str, str, list[str]]) -> str:
 def stream_url(row: tuple[str, str, str, list[str]]) -> str:
     value = row[3][-1] if row[3] else ""
     return value.split("|", 1)[0].split("$", 1)[0].strip()
+
+
+def route_allowed(row: tuple[str, str, str, list[str]], kind: str) -> bool:
+    """Reject obvious cross-category/prerecorded entries before network probing."""
+    name, group, _, _ = row
+    url = stream_url(row)
+    if not url or RECORDED_MEDIA.search(urllib.parse.urlsplit(url).path):
+        return False
+    label = f"{name} {group} {row[2]}"
+    if kind == "television":
+        return bool(TELEVISION_HINT.search(label))
+    if kind == "live":
+        return not TELEVISION_HINT.search(label) and not NON_LIVE_GROUP.search(group)
+    return True
 
 
 def fetch_probe(url: str, max_bytes: int = 256 * 1024,
@@ -554,9 +593,14 @@ def probe_headers(row: tuple[str, str, str, list[str]]) -> dict[str, str]:
 def probe_stream(url: str, headers: dict[str, str] | None = None) -> tuple[bool, int]:
     started = time.monotonic()
     try:
+        if RECORDED_MEDIA.search(urllib.parse.urlsplit(url).path):
+            return False, 0
         body, content_type = fetch_probe(url, headers=headers)
         text = body.decode("utf-8", errors="ignore").lstrip("\ufeff \r\n\t")
         if not text.startswith("#EXTM3U"):
+            if content_type.startswith(("video/mp4", "video/quicktime")) \
+                    or (len(body) > 8 and body[4:8] in (b"ftyp", b"styp")):
+                return False, int((time.monotonic() - started) * 1000)
             return media_segment_valid(body, content_type), int((time.monotonic() - started) * 1000)
         lines = [line.strip() for line in text.splitlines() if line.strip()]
         if not any(line.startswith("#EXT-X-") for line in lines):
@@ -648,13 +692,15 @@ def select_playlist_routes(rows: list[tuple[str, str, str, list[str]]],
 
 
 def cap_playlist_snapshot(text: str, max_routes: int,
-                          max_per_channel: int) -> list[str]:
+                          max_per_channel: int, kind: str = "") -> list[str]:
     """Migrate a last-good snapshot to current structural caps without probing it."""
     rows = parse_playlist(text, "last-good")
     selected = []
     seen = set()
     per_channel: dict[str, int] = {}
     for row in rows:
+        if kind and not route_allowed(row, kind):
+            continue
         channel = channel_key(row)
         url = stream_url(row)
         identity = (channel, url)
@@ -693,13 +739,17 @@ def collect_playlists(urls: list[str], max_bytes: int, child_limit: int,
                       previous_name: str, max_routes: int = PLAYLIST_MAX_ROUTES,
                       min_routes: int = PLAYLIST_MIN_ROUTES,
                       max_per_channel: int = MAX_ROUTES_PER_CHANNEL,
-                      max_probe_routes: int = MAX_PROBE_ROUTES) -> tuple[list[str], dict]:
+                      max_probe_routes: int = MAX_PROBE_ROUTES,
+                      kind: str = "",
+                      live_profile_pattern: str = "") -> tuple[list[str], dict]:
     started = time.monotonic()
     previous_rows: dict[tuple[str, str], tuple[str, str, str, list[str]]] = {}
     existing_snapshot = (OUTPUT / previous_name).is_file()
     if existing_snapshot:
         try:
             for row in parse_playlist((OUTPUT / previous_name).read_text(encoding="utf-8"), "last-good"):
+                if kind and not route_allowed(row, kind):
+                    continue
                 key = (channel_key(row), stream_url(row))
                 if all(key) and key not in previous_rows:
                     previous_rows[key] = row
@@ -716,13 +766,21 @@ def collect_playlists(urls: list[str], max_bytes: int, child_limit: int,
     failed_children = 0
     failed = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-        jobs = {pool.submit(load_playlist_feed, url, max_bytes, child_limit): url for url in urls}
+        jobs = {
+            pool.submit(
+                load_playlist_feed, url, max_bytes, child_limit,
+                live_profile_pattern if kind == "live" else "",
+            ): url
+            for url in urls
+        }
         for future in concurrent.futures.as_completed(jobs):
             url = jobs[future]
             try:
                 parsed, _, child_failures = future.result()
                 failed_children += child_failures
                 for row in parsed:
+                    if kind and not route_allowed(row, kind):
+                        continue
                     key = (channel_key(row), stream_url(row))
                     if all(key):
                         rows.setdefault(key, row)
@@ -827,15 +885,17 @@ def main() -> int:
         errors["vod"] = f"{type(error).__name__}: {error}"
         log("vod", "", errors["vod"])
     playlist_policy = (
-        ("television.m3u", "televisionFeeds", tv_max, tv_min),
-        ("live.m3u", "liveFeeds", live_max, live_min),
+        ("television.m3u", "televisionFeeds", tv_max, tv_min, "television"),
+        ("live.m3u", "liveFeeds", live_max, live_min, "live"),
     )
-    for name, field, route_limit, route_floor in playlist_policy:
+    live_profile_pattern = str(config.get("liveProfilePattern", ""))
+    for name, field, route_limit, route_floor, kind in playlist_policy:
         try:
             feeds = [str(url) for url in config.get(field, []) if isinstance(url, str)]
             playlist, status = collect_playlists(
                 feeds, max_bytes, children, name, route_limit, route_floor,
-                per_channel, max_probe_routes,
+                per_channel, max_probe_routes, kind,
+                live_profile_pattern if kind == "live" else "",
             )
             atomic_write(OUTPUT / name, ("\n".join(playlist) + "\n").encode("utf-8"))
             results[name.removesuffix(".m3u")] = status
@@ -848,7 +908,9 @@ def main() -> int:
             try:
                 if previous.is_file():
                     existing = previous.read_text(encoding="utf-8")
-                    capped = cap_playlist_snapshot(existing, route_limit, per_channel)
+                    capped = cap_playlist_snapshot(
+                        existing, route_limit, per_channel, kind
+                    )
                     atomic_write(previous, ("\n".join(capped) + "\n").encode("utf-8"))
             except Exception as migration_error:
                 log(name, "", f"last-good cap migration failed: {type(migration_error).__name__}")
