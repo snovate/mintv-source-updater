@@ -25,6 +25,7 @@ class RatingTests(unittest.TestCase):
         self.assertEqual("noadult", classify({"adult": False}))
         self.assertEqual("adult", classify({"contentRating": "noadult"}, "18+"))
         self.assertEqual("adult", classify({}, "https://missav.example.org/api"))
+        self.assertEqual("adult", classify({"contentRating": "noadult", "adult": False}, hint="adult"))
 
     def test_explicit_feed_categories(self):
         self.assertEqual("adult", feed_hint("https://example.org/tvbox_adult.json"))

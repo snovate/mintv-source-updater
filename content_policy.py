@@ -14,7 +14,7 @@ ADULT = re.compile(
 def classify(value, text="", hint="unknown"):
     explicit = str(value.get("contentRating", "")).strip().lower()
     # Contradictory adult evidence is never downgraded by a noadult declaration.
-    if explicit == "adult" or value.get("adult") is True or ADULT.search(text):
+    if explicit == "adult" or value.get("adult") is True or hint == "adult" or ADULT.search(text):
         return "adult"
     if "contentRating" in value:
         return explicit if explicit in RATINGS else "unknown"
