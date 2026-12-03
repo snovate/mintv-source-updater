@@ -48,11 +48,15 @@ jobs:
           import json
           from pathlib import Path
           root = Path("output")
-          vod = json.loads((root / "vod.json").read_text(encoding="utf-8"))
+          report = json.loads((root / "status.json").read_text(encoding="utf-8"))
           limits = json.loads(Path("sources.json").read_text(encoding="utf-8"))["limits"]
-          sites = vod.get("sites")
-          assert isinstance(sites, list) and 0 < len(sites) <= limits["vodMaxSites"]
-          assert all(int(site.get("type", -1)) in (0, 1) and not site.get("jar") for site in vod["sites"])
+          if (root / "vod.json").is_file():
+              vod = json.loads((root / "vod.json").read_text(encoding="utf-8"))
+              sites = vod.get("sites")
+              assert isinstance(sites, list) and 0 < len(sites) <= limits["vodMaxSites"]
+              assert all(int(site.get("type", -1)) in (0, 1) and not site.get("jar") for site in sites)
+          else:
+              assert report.get("errors", {}).get("vod"), "Missing VOD output without failure report"
           import re
           import sys
           sys.path.insert(0, ".")
@@ -61,6 +65,10 @@ jobs:
               ("television.m3u", "television", limits["televisionMinRoutes"], limits["televisionMaxRoutes"]),
               ("live.m3u", "live", limits["liveMinRoutes"], limits["liveMaxRoutes"]),
           ):
+              if not (root / name).is_file():
+                  assert report.get("errors", {}).get(kind), f"Missing {name} without failure report"
+                  print(f"::warning::{kind} initialization failed; other successful catalogs will be published.")
+                  continue
               text = (root / name).read_text(encoding="utf-8")
               rows = []
               info = None
@@ -137,6 +145,8 @@ jobs:
           for attempt in 1 2 3; do
             git fetch origin main:refs/remotes/origin/main
             git reset --soft origin/main
+            # A concurrent script deployment must not be reverted by this older runner.
+            git restore --source=origin/main --staged --worktree -- . ':!output'
             git add output/
             if git diff --cached --quiet; then
               echo "Snapshots already match the latest main branch."

@@ -9,6 +9,27 @@ from test_update_sources import UPDATER
 
 
 class IncrementalUpdateTests(unittest.TestCase):
+    def test_first_initialization_publishes_successful_category_despite_other_failures(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            config = root / "sources.json"
+            config.write_text('{"limits":{}}', encoding="utf-8")
+            output = root / "output"
+            output.mkdir()
+            catalog = {"sites": [{"key": "new", "name": "New", "type": 1,
+                                  "api": "https://new.example/api"}]}
+            with mock.patch.object(UPDATER, "CONFIG", config), \
+                    mock.patch.object(UPDATER, "OUTPUT", output), \
+                    mock.patch.object(UPDATER, "collect_vod", return_value=(
+                        catalog, {"availableCount": 1, "outcome": "partial"})), \
+                    mock.patch.object(UPDATER, "collect_playlists", side_effect=RuntimeError("offline")):
+                self.assertEqual(0, UPDATER.main())
+            self.assertEqual(catalog, json.loads((output / "vod.json").read_text(encoding="utf-8")))
+            self.assertFalse((output / "television.m3u").exists())
+            self.assertFalse((output / "live.m3u").exists())
+            status = json.loads((output / "status.json").read_text(encoding="utf-8"))
+            self.assertEqual({"television", "live"}, set(status["errors"]))
+
     def test_vod_partial_update_below_floor_retains_pending_and_isolates_exception(self):
         old = {"key": "old", "name": "Old", "type": 1, "api": "https://old.example/api"}
         new = {"key": "new", "name": "New", "type": 1, "api": "https://new.example/api"}
@@ -98,6 +119,8 @@ class IncrementalUpdateTests(unittest.TestCase):
         self.assertEqual("", UPDATER.refresh_reason(previous, "vod", 100, now, True))
         later = now + dt.timedelta(hours=25)
         self.assertEqual("scheduled", UPDATER.refresh_reason(previous, "vod", 100, later, True))
+        self.assertEqual("below-minimum", UPDATER.refresh_reason(
+            previous, "vod", 100, now + dt.timedelta(hours=2), True, catalog_present=False))
         previous["results"]["vod"]["availableCount"] = 90
         self.assertEqual("", UPDATER.refresh_reason(previous, "vod", 100, now, True))
         self.assertEqual("below-minimum", UPDATER.refresh_reason(

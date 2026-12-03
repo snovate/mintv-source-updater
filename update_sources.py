@@ -1221,13 +1221,13 @@ def recover_outputs() -> None:
 
 
 def refresh_reason(previous: dict, kind: str, minimum: int, now: dt.datetime,
-                   scheduled: bool) -> str:
+                   scheduled: bool, catalog_present: bool = True) -> str:
     if not scheduled:
         return "manual-or-code-update"
     result = previous.get("results", {}).get(kind, {})
     attempt = previous.get("attempts", {}).get(kind, {})
     count = result.get("availableCount", result.get("respondingApis", result.get("channelRoutes", 0)))
-    low = count < minimum or bool((result.get("requiredChannelCoverage") or {}).get("missing"))
+    low = not catalog_present or count < minimum or bool((result.get("requiredChannelCoverage") or {}).get("missing"))
     failures = int(attempt.get("failures", 0))
     interval = min(6, 2 ** min(failures, 3)) if low or failures else 24
     try:
@@ -1272,7 +1272,8 @@ def main() -> int:
     current_results = {}
     now = dt.datetime.now(dt.timezone.utc)
     scheduled = os.environ.get("MINTV_SCHEDULED") == "true"
-    reasons = {kind: refresh_reason(previous_report, kind, floor, now, scheduled)
+    reasons = {kind: refresh_reason(previous_report, kind, floor, now, scheduled,
+                                   (OUTPUT / ("vod.json" if kind == "vod" else kind + ".m3u")).is_file())
                for kind, floor in (("vod", vod_min), ("television", tv_min), ("live", live_min))}
     if not television_only and reasons["vod"]:
         try:
