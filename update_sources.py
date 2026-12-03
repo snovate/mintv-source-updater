@@ -41,6 +41,7 @@ TELEVISION_DECODE_TIMEOUT_SECONDS = 15
 TELEVISION_DECODE_SAMPLE_SECONDS = 8
 TELEVISION_SUSTAINED_DECODE_SECONDS = 125
 RETIRE_AFTER_FAILURES = 3
+RETIRE_GRACE_HOURS = 24
 HEALTH_RETENTION_DAYS = 90
 ADULT = re.compile(
     r"(成人|色情|情色|伦理片|番号|麻豆|天美|porn|xxx|adult|javdb|jable|hentai)",
@@ -189,19 +190,29 @@ def update_health_state(kind: str, checks: list[tuple[str, bool, int]]) -> None:
     routes = state["routes"]
     now = dt.datetime.now(dt.timezone.utc)
     now_text = now.isoformat()
-    for identity, available, elapsed in checks:
+    # Multiple samples in a round are one health transition, not multiple failures.
+    for identity, (available, elapsed) in dict(
+            (identity, (available, elapsed)) for identity, available, elapsed in checks).items():
         key = health_identity(kind, identity)
         previous = routes.get(key, {})
         if not isinstance(previous, dict):
             previous = {}
         failures = 0 if available else int(previous.get("consecutiveFailures", 0)) + 1
+        first_failure = "" if available else previous.get("firstFailureAt", "") or now_text
+        try:
+            grace_elapsed = (now - dt.datetime.fromisoformat(first_failure)).total_seconds() >= (
+                RETIRE_GRACE_HOURS * 3600
+            ) if first_failure else False
+        except ValueError:
+            grace_elapsed = False
         row = {
             "lastCheckedAt": now_text,
             "lastSuccessAt": now_text if available else previous.get("lastSuccessAt", ""),
             "lastLatencyMs": elapsed if available else previous.get("lastLatencyMs", -1),
             "consecutiveFailures": failures,
+            "firstFailureAt": first_failure,
             "status": "available" if available else (
-                "retired" if failures >= RETIRE_AFTER_FAILURES else "quarantined"
+                "retired" if failures >= RETIRE_AFTER_FAILURES and grace_elapsed else "quarantined"
             ),
         }
         routes[key] = row
@@ -218,6 +229,13 @@ def update_health_state(kind: str, checks: list[tuple[str, bool, int]]) -> None:
             kept[key] = value
     state["routes"] = kept
     publish("health-state.json", state)
+
+
+def retained_candidate(kind: str, identity: str, health: dict | None = None) -> bool:
+    """A temporary failure is retained as pending, never counted as verified."""
+    return (health if health is not None else read_health_state())["routes"].get(health_identity(kind, identity), {}).get(
+        "status", "quarantined"
+    ) != "retired"
 
 
 def valid_cms_response(body: bytes) -> bool:
@@ -264,6 +282,13 @@ def probe_site(site: dict) -> tuple[bool, int]:
     try:
         body, elapsed = fetch(target, 128 * 1024, timeout=PROBE_TIMEOUT_SECONDS)
         return valid_cms_response(body), elapsed
+    except Exception:
+        return False, PROBE_TIMEOUT_SECONDS * 1000
+
+
+def isolated_site_probe(site: dict) -> tuple[bool, int]:
+    try:
+        return probe_site(site)
     except Exception:
         return False, PROBE_TIMEOUT_SECONDS * 1000
 
@@ -337,7 +362,7 @@ def collect_vod(config: dict, max_bytes: int, max_depth: int, child_limit: int,
     probe_limit = max(max_sites, min(MAX_PROBE_ROUTES, int(limits.get("maxProbeRoutes", max_sites * 4))))
     candidates = candidates[:probe_limit]
     with concurrent.futures.ThreadPoolExecutor(max_workers=32) as pool:
-        measured = list(pool.map(probe_site, candidates))
+        measured = list(pool.map(isolated_site_probe, candidates))
     validated = []
     health_checks = []
     for item, (responded, elapsed) in zip(candidates, measured):
@@ -347,26 +372,41 @@ def collect_vod(config: dict, max_bytes: int, max_depth: int, child_limit: int,
         if responded:
             validated.append(item)
     update_health_state("vod", health_checks)
+    health = read_health_state()
     validated.sort(key=lambda item: (
         int(item.get("xmintvUpdaterProbeMs", 2**31)),
         source_key(item).casefold(),
     ))
-    ordered_sites = validated[:max_sites]
+    retained = []
+    for item, (responded, _) in zip(candidates, measured):
+        if not responded and source_key(item) in previous_keys and retained_candidate(
+                "vod", source_key(item) + "\n" + str(item.get("api", "")), health):
+            item["xmintvUpdaterState"] = "pending"
+            retained.append(item)
+    for item in validated:
+        item["xmintvUpdaterState"] = "available"
+    ordered_sites = (validated + retained)[:max_sites]
     status = {
         "updatedAt": dt.datetime.now(dt.timezone.utc).isoformat(),
         "candidateCount": len(candidates),
         "sourceCount": len(ordered_sites),
         "retainedLastGoodCandidates": len(previous_keys),
         "respondingApis": len(validated),
+        "availableCount": min(len(validated), max_sites),
+        "pendingCount": max(0, len(ordered_sites) - len(validated)),
+        "addedCount": sum(source_key(item) not in previous_keys for item in ordered_sites),
+        "retiredOrReplacedCount": len(previous_keys - {source_key(item) for item in ordered_sites}),
+        "belowMinimum": len(validated) < min_sites,
+        "outcome": "partial" if failed or retained or len(validated) < min_sites else "complete",
         "minimumRequired": min_sites,
         "maximumAllowed": max_sites,
         "feedCount": len(visited),
         "failedFeeds": len(failed),
         "elapsedMs": int((time.monotonic() - started) * 1000),
     }
-    if len(ordered_sites) < min_sites:
+    if not validated:
         raise RuntimeError(
-            f"VOD validated source count {len(ordered_sites)} is below minimum {min_sites}; "
+            f"VOD has no successfully validated sources; "
             f"candidateCount={len(candidates)}, retainedLastGoodCandidates={len(previous_keys)}, "
             f"feedCount={len(visited)}, failedFeeds={len(failed)}; keeping last-good"
         )
@@ -730,14 +770,14 @@ def probe_television_video(url: str, headers: dict[str, str] | None = None,
     if not ffmpeg:
         return False, int((time.monotonic() - started) * 1000)
     args = [
-        ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
+        ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-xerror",
         "-progress", "pipe:1",
         "-rw_timeout", str(TELEVISION_DECODE_TIMEOUT_SECONDS * 1_000_000),
     ]
     if headers:
         args.extend(["-headers", "".join(f"{key}: {value}\r\n" for key, value in headers.items())])
     args.extend([
-        "-i", request_url(url), "-map", "0:v:0", "-an", "-sn",
+        "-re", "-i", request_url(url), "-map", "0:v:0", "-an", "-sn",
         "-t", str(max(1, duration_seconds)), "-f", "null", "-",
     ])
     try:
@@ -999,6 +1039,24 @@ def collect_playlists(urls: list[str], max_bytes: int, child_limit: int,
         previous_name.removesuffix(".m3u"),
         health_checks,
     )
+    verified_urls = {stream_url(row) for row in selected}
+    verified_count = len(selected)
+    health = read_health_state()
+    pending_rows = [
+        row for row in previous_rows.values()
+        if stream_url(row) not in verified_urls
+        and stream_url(row) not in sustained_results
+        and retained_candidate(kind or previous_name.removesuffix(".m3u"), stream_url(row), health)
+    ]
+    # Newly successful routes take capacity first; old temporary failures use the rest.
+    pending_urls = {stream_url(row) for row in pending_rows}
+    selected = select_playlist_routes(
+        selected + pending_rows,
+        {**{url: (True, 2**40) for url in pending_urls},
+         **{stream_url(row): (True, probe_results.get(stream_url(row), (True, 0))[1])
+            for row in selected}},
+        max_routes, max_per_channel,
+    )
     configured_channels = []
     if kind == "television":
         try:
@@ -1009,6 +1067,8 @@ def collect_playlists(urls: list[str], max_bytes: int, child_limit: int,
             configured_channels = []
     coverage_counts: dict[str, int] = {}
     for row in selected:
+        if stream_url(row) in pending_urls:
+            continue
         coverage_key = television_coverage_key(row)
         coverage_counts[coverage_key] = coverage_counts.get(coverage_key, 0) + 1
     missing_required_channels = [
@@ -1030,7 +1090,15 @@ def collect_playlists(urls: list[str], max_bytes: int, child_limit: int,
             "present": [channel for channel in configured_channels if coverage_counts.get(channel, 0)],
             "missing": missing_required_channels,
         } if kind == "television" else None,
-        "videoFrameDecodePassedRoutes": len(selected) if kind == "television" else None,
+        "videoFrameDecodePassedRoutes": verified_count if kind == "television" else None,
+        "availableCount": verified_count,
+        "pendingCount": sum(stream_url(row) in pending_urls for row in selected),
+        "belowMinimum": verified_count < min_routes,
+        "addedCount": sum((channel_key(row), stream_url(row)) not in previous_rows for row in selected),
+        "retiredOrReplacedCount": len(set(previous_rows) - {
+            (channel_key(row), stream_url(row)) for row in selected
+        }),
+        "outcome": "partial" if failed or pending_rows or verified_count < min_routes else "complete",
         "sustainedVideoDecodePassedRoutes": sum(
             1 for valid, _ in sustained_results.values() if valid
         ) if kind == "television" else None,
@@ -1057,9 +1125,9 @@ def collect_playlists(urls: list[str], max_bytes: int, child_limit: int,
         "failedFeeds": len(failed) + failed_children,
         "elapsedMs": int((time.monotonic() - started) * 1000),
     }
-    if len(selected) < min_routes:
+    if not verified_count:
         raise RuntimeError(
-            f"{previous_name} validated route count {len(selected)} is below minimum {min_routes}; "
+            f"{previous_name} has no successfully validated routes; "
             f"previousRoutes={len(previous_rows)}, previousAvailableRoutes={previous_valid}, "
             f"freshCandidates={status['freshCandidates']}, freshProbedRoutes={len(fresh_rows)}, "
             f"freshAvailableRoutes={status['freshAvailableRoutes']}, "
@@ -1068,6 +1136,7 @@ def collect_playlists(urls: list[str], max_bytes: int, child_limit: int,
         )
     if kind == "television" and missing_required_channels:
         status["coverageState"] = "partial"
+        status["outcome"] = "partial"
         log("television", "", "Publishing decoded routes; missing CCTV channels: "
             + ",".join(missing_required_channels))
     elif kind == "television":
@@ -1089,6 +1158,10 @@ def collect_playlists(urls: list[str], max_bytes: int, child_limit: int,
             if kind == "television" and stream_url(row) in sustained_results
             else ("not-selected" if kind == "television" else ""),
         )
+        if stream_url(row) in pending_urls:
+            info = replace_extinf_attribute(info, "xmintv-probe-state", "pending")
+            info = replace_extinf_attribute(info, "xmintv-probe-scope", "historical-unverified")
+            info = replace_extinf_attribute(info, "xmintv-sustained-state", "not-tested")
         # Ensure a source's group metadata is present without changing the rest of
         # its EXTINF attributes.
         if "group-title=" not in info:
@@ -1099,10 +1172,71 @@ def collect_playlists(urls: list[str], max_bytes: int, child_limit: int,
 
 
 def atomic_write(path: Path, data: bytes) -> None:
+    validate_output(path.name, data)
     path.parent.mkdir(parents=True, exist_ok=True)
+    if path.name in ("vod.json", "television.m3u", "live.m3u") and path.is_file():
+        try:
+            old = path.read_bytes()
+            validate_output(path.name, old)
+        except (OSError, ValueError):
+            old = None
+        if old is not None:
+            backup = path.with_name(path.name + ".previous")
+            backup_temp = backup.with_suffix(backup.suffix + ".tmp")
+            backup_temp.write_bytes(old)
+            os.replace(backup_temp, backup)
     temp = path.with_suffix(path.suffix + ".tmp")
     temp.write_bytes(data)
     os.replace(temp, path)
+
+
+def validate_output(name: str, data: bytes) -> None:
+    if not data.strip():
+        raise ValueError(f"{name}: refusing empty output")
+    if name == "vod.json":
+        obj = read_json(data)
+        if not isinstance(obj, dict) or not any(eligible_site(site) for site in obj.get("sites", [])):
+            raise ValueError("vod.json: refusing empty catalog")
+    elif name in ("television.m3u", "live.m3u"):
+        if not parse_playlist(data.decode("utf-8-sig"), name):
+            raise ValueError(f"{name}: refusing empty playlist")
+
+
+def recover_outputs() -> None:
+    for name in ("vod.json", "television.m3u", "live.m3u"):
+        path = OUTPUT / name
+        try:
+            validate_output(name, path.read_bytes())
+            continue
+        except (OSError, ValueError):
+            pass
+        try:
+            data = path.with_name(name + ".previous").read_bytes()
+            validate_output(name, data)
+            atomic_write(path, data)
+        except (OSError, ValueError):
+            # An uninitialized catalog stays absent; never create an empty file.
+            if path.is_file():
+                os.replace(path, path.with_name(name + ".invalid"))
+
+
+def refresh_reason(previous: dict, kind: str, minimum: int, now: dt.datetime,
+                   scheduled: bool) -> str:
+    if not scheduled:
+        return "manual-or-code-update"
+    result = previous.get("results", {}).get(kind, {})
+    attempt = previous.get("attempts", {}).get(kind, {})
+    count = result.get("availableCount", result.get("respondingApis", result.get("channelRoutes", 0)))
+    low = count < minimum or bool((result.get("requiredChannelCoverage") or {}).get("missing"))
+    failures = int(attempt.get("failures", 0))
+    interval = min(6, 2 ** min(failures, 3)) if low or failures else 24
+    try:
+        at = dt.datetime.fromisoformat(attempt.get("at") or result["updatedAt"])
+        if (now - at).total_seconds() < interval * 3600:
+            return ""
+    except (KeyError, ValueError, TypeError):
+        return "initialize"
+    return "below-minimum" if low else "retry" if failures else "scheduled"
 
 
 def publish(name: str, value: object) -> None:
@@ -1115,6 +1249,11 @@ def publish(name: str, value: object) -> None:
 def main() -> int:
     config = json.loads(CONFIG.read_text(encoding="utf-8"))
     television_only = os.environ.get("MINTV_UPDATE_ONLY") == "television"
+    recover_outputs()
+    try:
+        previous_report = read_json((OUTPUT / "status.json").read_bytes())
+    except Exception:
+        previous_report = {}
     max_bytes = int(config.get("maxBytes", 4 * 1024 * 1024))
     depth = int(config.get("maxCatalogDepth", 2))
     children = int(config.get("maxCatalogChildren", 24))
@@ -1127,13 +1266,21 @@ def main() -> int:
     live_min = max(1, min(live_max, int(limits.get("liveMinRoutes", PLAYLIST_MIN_ROUTES))))
     per_channel = max(1, min(5, int(limits.get("maxRoutesPerChannel", MAX_ROUTES_PER_CHANNEL))))
     max_probe_routes = max(1, min(MAX_PROBE_ROUTES, int(limits.get("maxProbeRoutes", MAX_PROBE_ROUTES))))
-    results = {}
-    errors = {}
-    if not television_only:
+    results = dict(previous_report.get("results", {}))
+    errors = dict(previous_report.get("errors", {}))
+    attempts = dict(previous_report.get("attempts", {}))
+    current_results = {}
+    now = dt.datetime.now(dt.timezone.utc)
+    scheduled = os.environ.get("MINTV_SCHEDULED") == "true"
+    reasons = {kind: refresh_reason(previous_report, kind, floor, now, scheduled)
+               for kind, floor in (("vod", vod_min), ("television", tv_min), ("live", live_min))}
+    if not television_only and reasons["vod"]:
         try:
             vod, status = collect_vod(config, max_bytes, depth, children, limits)
             publish("vod.json", vod)
             results["vod"] = status
+            current_results["vod"] = status
+            errors.pop("vod", None)
         except Exception as error:
             errors["vod"] = f"{type(error).__name__}: {error}"
             log("vod", "", errors["vod"])
@@ -1145,6 +1292,8 @@ def main() -> int:
     for name, field, route_limit, route_floor, kind in playlist_policy:
         if television_only and kind != "television":
             continue
+        if not reasons[kind]:
+            continue
         try:
             feeds = [str(url) for url in config.get(field, []) if isinstance(url, str)]
             playlist, status = collect_playlists(
@@ -1154,6 +1303,8 @@ def main() -> int:
             )
             atomic_write(OUTPUT / name, ("\n".join(playlist) + "\n").encode("utf-8"))
             results[name.removesuffix(".m3u")] = status
+            current_results[kind] = status
+            errors.pop(kind, None)
         except Exception as error:
             errors[name.removesuffix(".m3u")] = f"{type(error).__name__}: {error}"
             log(name, "", errors[name.removesuffix(".m3u")])
@@ -1166,16 +1317,29 @@ def main() -> int:
         publish("health-state.json", health)
     except Exception as error:
         log("health", "", f"state save failed: {type(error).__name__}: {error}")
+    for kind in ("television",) if television_only else ("vod", "television", "live"):
+        if not reasons[kind]:
+            continue
+        attempts[kind] = {
+            "at": dt.datetime.now(dt.timezone.utc).isoformat(),
+            "startedAt": now.isoformat(), "trigger": reasons[kind],
+            "failures": 0 if kind in current_results else int(attempts.get(kind, {}).get("failures", 0)) + 1,
+            "outcome": current_results.get(kind, {}).get("outcome", "failed-kept-previous"),
+        }
     report = {
         "updatedAt": dt.datetime.now(dt.timezone.utc).isoformat(),
         "results": results,
         "errors": errors,
+        "attempts": attempts,
     }
     publish("status.json", report)
     print(json.dumps(report, ensure_ascii=False, indent=2))
-    if not results:
+    if not current_results and any(reasons.values()):
         required = ("vod.json", "television.m3u", "live.m3u")
-        if not all((OUTPUT / name).is_file() for name in required):
+        try:
+            for name in required:
+                validate_output(name, (OUTPUT / name).read_bytes())
+        except (OSError, ValueError):
             print("All source groups failed and no complete last-good set exists.", file=sys.stderr)
             return 1
         print("All groups kept their last-good snapshots; health and failure status were updated.")

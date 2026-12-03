@@ -365,7 +365,8 @@ class SourceUpdaterTests(unittest.TestCase):
                 )
 
         self.assertEqual(["last-good", "new-candidates"], [call[0] for call in calls])
-        self.assertEqual("https://new.example/live.m3u8", lines[-1])
+        self.assertEqual("https://new.example/live.m3u8", lines[2])
+        self.assertEqual("https://old.example/live.m3u8", lines[-1])
         self.assertIn('xmintv-probe-ms="210"', lines[1])
         self.assertEqual(1, status["previousRoutes"])
         self.assertEqual(0, status["previousAvailableRoutes"])
@@ -445,9 +446,13 @@ class SourceUpdaterTests(unittest.TestCase):
             output.mkdir()
             config = root / "sources.json"
             config.write_text('{"limits":{}}', encoding="utf-8")
-            (output / "vod.json").write_text('{"sites":[]}', encoding="utf-8")
+            (output / "vod.json").write_text(
+                '{"sites":[{"key":"old","name":"Old","type":1,"api":"https://cms.example/api"}]}',
+                encoding="utf-8")
             for name in ("television.m3u", "live.m3u"):
-                (output / name).write_text("#EXTM3U\n", encoding="utf-8")
+                (output / name).write_text(
+                    "#EXTM3U\n#EXTINF:-1,CCTV1\nhttps://media.example/live.m3u8\n",
+                    encoding="utf-8")
 
             with mock.patch.object(UPDATER, "CONFIG", config), \
                     mock.patch.object(UPDATER, "OUTPUT", output), \

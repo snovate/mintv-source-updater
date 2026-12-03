@@ -8,7 +8,7 @@ on:
         type: boolean
         default: false
   schedule:
-    - cron: "17 20 * * *"
+    - cron: "17 * * * *"
   push:
     paths:
       - "sources.json"
@@ -25,7 +25,7 @@ concurrency:
 jobs:
   update:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 240
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -39,7 +39,8 @@ jobs:
         run: python3 -m unittest discover -s tests -v
       - name: Fetch, filter and publish independent source catalogs
         env:
-          MINTV_UPDATE_ONLY: ${{ (inputs.television_only || github.event_name == 'push') && 'television' || '' }}
+          MINTV_UPDATE_ONLY: ${{ inputs.television_only && 'television' || '' }}
+          MINTV_SCHEDULED: ${{ github.event_name == 'schedule' }}
         run: python3 update_sources.py
       - name: Validate output files
         run: |
@@ -50,7 +51,7 @@ jobs:
           vod = json.loads((root / "vod.json").read_text(encoding="utf-8"))
           limits = json.loads(Path("sources.json").read_text(encoding="utf-8"))["limits"]
           sites = vod.get("sites")
-          assert isinstance(sites, list) and limits["vodMinSites"] <= len(sites) <= limits["vodMaxSites"]
+          assert isinstance(sites, list) and 0 < len(sites) <= limits["vodMaxSites"]
           assert all(int(site.get("type", -1)) in (0, 1) and not site.get("jar") for site in vod["sites"])
           import re
           import sys
@@ -70,7 +71,7 @@ jobs:
                       match = re.search(r'(?:^|\s)tvg-id="([^"]+)"', info, re.I)
                       rows.append(match.group(1).casefold() if match else info.rsplit(",", 1)[-1].casefold())
                       info = None
-              assert text.startswith("#EXTM3U") and floor <= len(rows) <= cap, (name, len(rows))
+              assert text.startswith("#EXTM3U") and 0 < len(rows) <= cap, (name, len(rows))
               assert max((rows.count(channel) for channel in set(rows)), default=0) <= limits["maxRoutesPerChannel"]
               parsed = update_sources.parse_playlist(text, name)
               assert len(parsed) == len(rows) and all(
@@ -78,15 +79,17 @@ jobs:
               ), f"{name} contains cross-category or recorded-media entries"
           report = json.loads((root / "status.json").read_text(encoding="utf-8"))
           tv_status = report.get("results", {}).get("television")
-          if tv_status:
+          if tv_status and not report.get("errors", {}).get("television"):
               assert tv_status["verificationScope"] == "video-decode-8s-all-routes-plus-125s-best-route-per-channel"
-              assert tv_status["videoFrameDecodePassedRoutes"] == tv_status["channelRoutes"]
+              assert tv_status["videoFrameDecodePassedRoutes"] + tv_status.get("pendingCount", 0) == tv_status["channelRoutes"]
               assert all(
                   ('xmintv-probe-state="video-decoded"' in row[2]
                    and 'xmintv-probe-scope="video-decode-8s"' in row[2])
                   or ('xmintv-probe-state="sustained-video-decoded"' in row[2]
                       and 'xmintv-probe-scope="video-decode-125s"' in row[2]
                       and 'xmintv-sustained-state="passed"' in row[2])
+                  or ('xmintv-probe-state="pending"' in row[2]
+                      and 'xmintv-probe-scope="historical-unverified"' in row[2])
                   for row in update_sources.parse_playlist(
                       (root / "television.m3u").read_text(encoding="utf-8"), "television.m3u"
                   )
@@ -110,7 +113,16 @@ jobs:
               print("Television update failed validation; its last-good snapshot was retained.")
           health = json.loads((root / "health-state.json").read_text(encoding="utf-8"))
           assert isinstance(health.get("routes"), dict)
-          print("Validated VOD, television and live outputs.")
+          for kind, attempt in report.get("attempts", {}).items():
+              outcome = attempt.get("outcome", "unknown")
+              result = report.get("results", {}).get(kind, {})
+              line = f"{kind}: {outcome}; available={result.get('availableCount', 'unknown')}; pending={result.get('pendingCount', 0)}; trigger={attempt.get('trigger')}"
+              print(line)
+              with open(__import__("os").environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+                  summary.write(line + "\n\n")
+              if outcome != "complete":
+                  print(f"::warning::{line}")
+          print("Validated nonempty snapshots; see per-category outcomes for refresh results.")
           PY
       - name: Commit changed snapshots
         run: |

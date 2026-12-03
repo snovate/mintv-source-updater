@@ -7,10 +7,13 @@ three independent data-only snapshots:
 - `output/television.m3u`: TV channel playlist snapshot.
 - `output/live.m3u`: live channel playlist snapshot.
 
-The workflow runs daily at 20:17 UTC (04:17 China Standard Time) and can also be
-run manually from the Actions tab. It keeps prior output files if a source group
-fails or parses to an empty result. Each output is written atomically and validated
-before GitHub Actions commits it.
+The workflow checks hourly at minute 17. Each category normally refreshes every
+24 hours; a verified count below its target triggers replenishment, with a 1–6 hour
+failure backoff. Manual runs bypass the due-time check. These are scheduling
+targets: GitHub may delay scheduled jobs. No long-running service is required.
+Each nonempty output is validated and replaced atomically, with a `.previous`
+snapshot. Failed or empty updates preserve the prior file; corrupt files recover
+from a valid backup or are quarantined rather than served as an empty catalog.
 
 ## Self-hosting model
 
@@ -56,10 +59,27 @@ later or sustain a full program. Only one route per channel receives the long te
 other listed routes have passed the short decode test. Neither duration proves the
 channel named by playlist metadata, so channel identity remains `pending` until
 independently confirmed. Missing CCTV coverage is reported explicitly and does not
-block publication of other decoded channels. The minimum route-count safeguard
-still retains the previous snapshot when too few routes pass. Missing channels
-are never filled with unverified audio or mislabeled sources.
+block publication of other decoded channels. Minimum counts trigger replenishment,
+never veto partial successful updates. Historical temporary failures may remain
+explicitly marked `pending` / `historical-unverified`; they do not count as verified.
+Routes failing the sustained video test are excluded immediately. Neither pending
+routes nor missing channels are presented as successfully decoded.
 
 Manual runs can select `television_only` to refresh television without refreshing
-VOD or live catalogs. Push-triggered runs also refresh television only; scheduled
-runs retain the existing full-catalog update behavior.
+VOD or live catalogs. Other manual/push runs update all three catalogs independently.
+
+## Incremental refresh and retirement
+
+Each worker isolates exceptions. Successful candidates update/add records, ordered
+ahead of temporary failures. Existing failed candidates remain pending until at
+least three failed rounds and 24 hours since the first failure, then retire; a
+successful probe restores them. Caps remain 500 VOD sources, 3000 television/live
+routes per category and five routes per channel. Targets (100 / 1000 / 1000) never
+count pending records or force a file to be replaced with an empty result.
+
+`output/status.json` preserves each category's last successful result and reports
+the latest attempt separately, including trigger, failure streak and outcome.
+Partial publication, full publication and failure retaining the previous file are
+distinct in the Actions summary. Available, pending, added and retired/replaced
+counts and CCTV coverage gaps are reported. Green workflow status is not evidence
+that every category refreshed or every route is playable from every network.
