@@ -25,6 +25,13 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
+from contextvars import ContextVar
+from content_policy import classify, feed_hint, allocate, counts
+import catalog_crypto
+
+ACTIVE_RATING = ContextVar("active_rating", default=None)
+FEED_RATINGS = {}
+RATING_POLICY = None
 
 ROOT = Path(__file__).resolve().parent
 OUTPUT = ROOT / "output"
@@ -47,6 +54,21 @@ ADULT = re.compile(
     r"(成人|色情|情色|伦理片|番号|麻豆|天美|porn|xxx|adult|javdb|jable|hentai)",
     re.IGNORECASE,
 )
+RATING_FIELD = "contentRating"
+
+
+def site_rating(site, hint="unknown"):
+    return classify(site, " ".join(str(site.get(key, "")) for key in ("name", "key", "api")), hint)
+
+
+def row_rating(row):
+    match = re.search(r'(?:^|\s)contentRating="([^"]*)"', row[2], re.I)
+    return classify({"contentRating": match.group(1)} if match else {},
+                    row[0] + " " + row[1])
+
+
+def catalog_bytes(name):
+    return catalog_crypto.decode((OUTPUT / name).read_bytes(), name)
 PLUGIN = re.compile(r"\.(?:jar|apk|dex|js)(?:[?#;]|$)", re.IGNORECASE)
 RECORDED_MEDIA = re.compile(
     r"\.(?:mp4|m4v|mkv|avi|mov|wmv|webm)(?:$|[?#|])",
@@ -142,6 +164,9 @@ def fetch(url: str, max_bytes: int, user_agent: str = "",
 
 
 def read_json(body: bytes) -> dict:
+    if b'"mintv-catalog"' in body[:256]:
+        envelope = json.loads(body)
+        body = catalog_crypto.decode(body, envelope.get("catalog", ""))
     text = body.decode("utf-8-sig", errors="strict")
     value = json.loads(text)
     if not isinstance(value, dict):
@@ -162,7 +187,7 @@ def eligible_site(site: object) -> bool:
         return False
     if site.get("jar") or PLUGIN.search(str(site.get("ext", ""))):
         return False
-    if ADULT.search(blob) or any(x in blob for x in ("wexguard", "clbug.com", "扫码", "广告激活")):
+    if (ACTIVE_RATING.get() is None and site_rating(site) == "adult") or any(x in blob for x in ("wexguard", "clbug.com", "扫码", "广告激活")):
         return False
     return True
 
@@ -293,7 +318,7 @@ def isolated_site_probe(site: dict) -> tuple[bool, int]:
         return False, PROBE_TIMEOUT_SECONDS * 1000
 
 
-def collect_vod(config: dict, max_bytes: int, max_depth: int, child_limit: int,
+def _collect_vod(config: dict, max_bytes: int, max_depth: int, child_limit: int,
                 limits: dict | None = None) -> tuple[dict, dict]:
     limits = limits or {}
     max_sites = max(1, min(500, int(limits.get("vodMaxSites", VOD_MAX_SITES))))
@@ -306,6 +331,9 @@ def collect_vod(config: dict, max_bytes: int, max_depth: int, child_limit: int,
         for site in previous.get("sites", []):
             if eligible_site(site):
                 item = dict(site)
+                item["contentRating"] = site_rating(item)
+                if ACTIVE_RATING.get() and item["contentRating"] != ACTIVE_RATING.get():
+                    continue
                 found[source_key(item)] = item
                 previous_keys.add(source_key(item))
     except Exception:
@@ -327,6 +355,9 @@ def collect_vod(config: dict, max_bytes: int, max_depth: int, child_limit: int,
                     continue
                 item = dict(site)
                 item.pop("jar", None)
+                item["contentRating"] = site_rating(item, feed_hint(url, FEED_RATINGS))
+                if ACTIVE_RATING.get() and item["contentRating"] != ACTIVE_RATING.get():
+                    continue
                 key = source_key(item)
                 if not key:
                     continue
@@ -348,6 +379,9 @@ def collect_vod(config: dict, max_bytes: int, max_depth: int, child_limit: int,
                     child = row.get("url", "") if isinstance(row, dict) else row
                     resolved = urllib.parse.urljoin(url, str(child))
                     if urllib.parse.urlsplit(resolved).scheme in ("http", "https"):
+                        parent_hint = feed_hint(url, FEED_RATINGS)
+                        if feed_hint(resolved, FEED_RATINGS) == "unknown" and parent_hint != "unknown":
+                            FEED_RATINGS[resolved] = parent_hint
                         queue.append((resolved, depth + 1))
             log("vod", url, f"ok {elapsed}ms; total={len(found)}")
         except Exception as error:  # keep the last good aggregate on an upstream failure
@@ -416,7 +450,7 @@ def collect_vod(config: dict, max_bytes: int, max_depth: int, child_limit: int,
 
 def title_group(text: str) -> str:
     value = text.strip().strip(",")
-    if value and not ADULT.search(value):
+    if value:
         return value[:80]
     return "其他"
 
@@ -426,7 +460,7 @@ def safe_stream(value: str) -> str:
     return value if public_http_url(value.split("|", 1)[0].split("$", 1)[0]) else ""
 
 
-def parse_playlist(text: str, source: str) -> list[tuple[str, str, str, list[str]]]:
+def parse_playlist(text: str, source: str, include_rated: bool = False) -> list[tuple[str, str, str, list[str]]]:
     rows: list[tuple[str, str, str, list[str]]] = []
     group = "其他"
     extinf = ""
@@ -445,9 +479,14 @@ def parse_playlist(text: str, source: str) -> list[tuple[str, str, str, list[str
                 continue
             stream = safe_stream(line)
             name = extinf.rsplit(",", 1)[-1].strip()
-            if stream and name and not ADULT.search(name):
+            if stream and name and (include_rated or ACTIVE_RATING.get() is not None or not ADULT.search(name)):
                 match = re.search(r'(?:^|\s)group-title="([^"]*)"', extinf)
                 row_group = title_group(match.group(1)) if match else group
+                if include_rated or ACTIVE_RATING.get() is not None:
+                    existing = re.search(r'(?:^|\s)contentRating="([^"]*)"', extinf, re.I)
+                    rating = classify({"contentRating": existing.group(1)} if existing else {},
+                                      name + " " + row_group, feed_hint(source, FEED_RATINGS))
+                    extinf = replace_extinf_attribute(extinf, "contentRating", rating)
                 if source == "last-good":
                     extinf = set_extinf_attribute(
                         extinf, "xmintv-origin", playlist_origin(source)
@@ -465,12 +504,15 @@ def parse_playlist(text: str, source: str) -> list[tuple[str, str, str, list[str
             continue
         if not line.startswith("#") and "," in line:
             name, values = line.split(",", 1)
-            if ADULT.search(name):
+            if not include_rated and ACTIVE_RATING.get() is None and ADULT.search(name):
                 continue
             for value in re.split(r"[#|]", values):
                 stream = safe_stream(value)
                 if stream:
                     info = f'#EXTINF:-1 group-title="{group}",{name.strip()}'
+                    if include_rated or ACTIVE_RATING.get() is not None:
+                        info = replace_extinf_attribute(info, "contentRating",
+                            classify({}, name + " " + group, feed_hint(source, FEED_RATINGS)))
                     if source == "last-good":
                         info = set_extinf_attribute(
                             info, "xmintv-origin", playlist_origin(source)
@@ -521,12 +563,16 @@ def load_playlist_feed(url: str, max_bytes: int, child_limit: int,
         ):
             try:
                 child_body, _ = fetch(child, max_bytes, user_agent)
-                rows.extend(parse_playlist(child_body.decode("utf-8-sig", errors="replace"), child))
+                child_hint = feed_hint(child, FEED_RATINGS)
+                parent_hint = feed_hint(url, FEED_RATINGS)
+                if child_hint == "unknown" and parent_hint != "unknown":
+                    FEED_RATINGS[child] = parent_hint
+                rows.extend(parse_playlist(child_body.decode("utf-8-sig", errors="replace"), child, True))
             except Exception as error:
                 log("playlist", child, f"failed: {type(error).__name__}: {error}")
                 failed_children += 1
         return rows, len(body), failed_children
-    rows = parse_playlist(text, url)
+    rows = parse_playlist(text, url, True)
     return rows, len(body), 0
 
 
@@ -598,6 +644,8 @@ def replace_extinf_attribute(info: str, name: str, value: str) -> str:
 def route_allowed(row: tuple[str, str, str, list[str]], kind: str) -> bool:
     """Reject obvious cross-category/prerecorded entries before network probing."""
     name, group, _, _ = row
+    if ACTIVE_RATING.get() and row_rating(row) != ACTIVE_RATING.get():
+        return False
     url = stream_url(row)
     if not url or RECORDED_MEDIA.search(urllib.parse.urlsplit(url).path):
         return False
@@ -956,7 +1004,7 @@ def mark_probe_state(row: tuple[str, str, str, list[str]], kind: str,
     return name, group, info, metadata
 
 
-def collect_playlists(urls: list[str], max_bytes: int, child_limit: int,
+def _collect_playlists(urls: list[str], max_bytes: int, child_limit: int,
                       previous_name: str, max_routes: int = PLAYLIST_MAX_ROUTES,
                       min_routes: int = PLAYLIST_MIN_ROUTES,
                       max_per_channel: int = MAX_ROUTES_PER_CHANNEL,
@@ -968,7 +1016,7 @@ def collect_playlists(urls: list[str], max_bytes: int, child_limit: int,
     existing_snapshot = (OUTPUT / previous_name).is_file()
     if existing_snapshot:
         try:
-            for row in parse_playlist((OUTPUT / previous_name).read_text(encoding="utf-8"), "last-good"):
+            for row in parse_playlist(catalog_bytes(previous_name).decode("utf-8"), "last-good"):
                 if kind and not route_allowed(row, kind):
                     continue
                 key = (channel_key(row), stream_url(row))
@@ -1171,8 +1219,130 @@ def collect_playlists(urls: list[str], max_bytes: int, child_limit: int,
     return output, status
 
 
+def collect_vod(config, max_bytes, max_depth, child_limit, limits=None):
+    if not config.get("ratingPolicy", {}).get("enabled"):
+        return _collect_vod(config, max_bytes, max_depth, child_limit, limits)
+    limits = limits or {}
+    cap = int(limits.get("vodMaxSites", 500))
+    adult_cap = min(cap, int(limits.get("vodAdultMaxSites", 50)))
+    normal_min, adult_min = int(limits.get("vodMinSites", 100)), int(limits.get("vodAdultMinSites", 20))
+    prior = []
+    try:
+        prior = read_json(catalog_bytes("vod.json")).get("sites", [])
+    except Exception:
+        pass
+    combined, reports, failures = [], {}, {}
+    for label in ("noadult", "adult"):
+        token = ACTIVE_RATING.set(label)
+        try:
+            part_limits = dict(limits)
+            if label == "adult":
+                part_limits.update(vodMaxSites=adult_cap, vodMinSites=adult_min)
+            result, reports[label] = _collect_vod(config, max_bytes, max_depth, child_limit, part_limits)
+            combined.extend(result["sites"])
+        except Exception as error:
+            failures[label] = f"{type(error).__name__}: {error}"
+            for site in prior:
+                if site_rating(site) == label and retained_candidate(
+                        "vod", source_key(site) + "\n" + str(site.get("api", ""))):
+                    item = dict(site)
+                    item.update(contentRating=label, xmintvUpdaterState="pending")
+                    combined.append(item)
+        finally:
+            ACTIVE_RATING.reset(token)
+    if not reports:
+        raise RuntimeError(f"Both VOD rating groups failed; keeping previous: {failures}")
+    combined = allocate(combined, site_rating, cap, adult_cap,
+                        lambda item: (source_key(item), item.get("api")))
+    rating_counts = counts(combined, site_rating,
+        lambda item: item.get("xmintvUpdaterState") == "available",
+        normal_min, adult_min, adult_cap)
+    report = dict(reports.get("noadult", {}))
+    report.update(updatedAt=dt.datetime.now(dt.timezone.utc).isoformat(),
+                  availableCount=rating_counts["noadult"]["available"],
+                  sourceCount=len(combined), ratingCounts=rating_counts,
+                  ratingErrors=failures,
+                  belowMinimum=rating_counts["noadult"]["belowMinimum"],
+                  outcome="partial" if failures or any(rating_counts[label]["belowMinimum"]
+                            for label in ("noadult", "adult")) else "complete")
+    return {"spider": "", "sites": combined, "lives": [], "parses": [],
+            "ratingSchema": 1}, report
+
+
+def collect_playlists(urls, max_bytes, child_limit, previous_name,
+                      max_routes=PLAYLIST_MAX_ROUTES, min_routes=PLAYLIST_MIN_ROUTES,
+                      max_per_channel=MAX_ROUTES_PER_CHANNEL, max_probe_routes=MAX_PROBE_ROUTES,
+                      kind="", live_profile_pattern=""):
+    if not RATING_POLICY:
+        return _collect_playlists(urls, max_bytes, child_limit, previous_name,
+            max_routes, min_routes, max_per_channel, max_probe_routes, kind, live_profile_pattern)
+    adult_cap = min(max_routes, int(RATING_POLICY.get(kind + "AdultMaxRoutes", 500)))
+    adult_min = int(RATING_POLICY.get(kind + "AdultMinRoutes", 100))
+    prior = []
+    try:
+        prior = parse_playlist(catalog_bytes(previous_name).decode("utf-8"), "last-good", True)
+    except Exception:
+        pass
+    combined, reports, failures = [], {}, {}
+    for label in ("noadult", "adult"):
+        token = ACTIVE_RATING.set(label)
+        try:
+            lines, reports[label] = _collect_playlists(
+                urls, max_bytes, child_limit, previous_name,
+                adult_cap if label == "adult" else max_routes,
+                adult_min if label == "adult" else min_routes,
+                max_per_channel, max_probe_routes, kind, live_profile_pattern)
+            combined.extend(parse_playlist("\n".join(lines), "last-good", True))
+        except Exception as error:
+            failures[label] = f"{type(error).__name__}: {error}"
+            for row in prior:
+                if row_rating(row) == label and retained_candidate(kind, stream_url(row)):
+                    info = replace_extinf_attribute(row[2], "xmintv-probe-state", "pending")
+                    info = replace_extinf_attribute(info, "xmintv-probe-scope", "historical-unverified")
+                    info = replace_extinf_attribute(info, "xmintv-sustained-state", "not-tested")
+                    combined.append((row[0], row[1], info, row[3]))
+        finally:
+            ACTIVE_RATING.reset(token)
+    if not reports:
+        raise RuntimeError(f"Both {kind} rating groups failed; keeping previous: {failures}")
+    combined = allocate(combined, row_rating, max_routes, adult_cap,
+                        lambda row: (channel_key(row), stream_url(row)))
+    channel_counts, bounded = {}, []
+    for row in combined:
+        key = channel_key(row)
+        if channel_counts.get(key, 0) >= max_per_channel:
+            continue
+        channel_counts[key] = channel_counts.get(key, 0) + 1
+        bounded.append(row)
+    combined = bounded
+    rating_counts = counts(combined, row_rating,
+        lambda row: 'xmintv-probe-state="pending"' not in row[2], min_routes, adult_min, adult_cap)
+    report = dict(reports.get("noadult", {}))
+    report.update(updatedAt=dt.datetime.now(dt.timezone.utc).isoformat(),
+                  availableCount=rating_counts["noadult"]["available"],
+                  channelRoutes=len(combined), ratingCounts=rating_counts, ratingErrors=failures,
+                  ratingReports=reports, channels=len(channel_counts),
+                  pendingCount=sum(entry["pending"] for entry in rating_counts.values()),
+                  belowMinimum=rating_counts["noadult"]["belowMinimum"],
+                  outcome="partial" if failures or any(rating_counts[label]["belowMinimum"]
+                            for label in ("noadult", "adult")) else "complete")
+    if kind == "television":
+        report["videoFrameDecodePassedRoutes"] = sum(entry["available"] for entry in rating_counts.values())
+        report["verificationScope"] = "video-decode-8s-all-routes-plus-125s-best-route-per-channel"
+        for field in ("sustainedValidationChannels", "sustainedFailedRoutesExcluded",
+                      "sustainedVideoDecodePassedRoutes"):
+            report[field] = sum(part.get(field, 0) for part in reports.values())
+        report.setdefault("requiredChannelCoverage", {"missing": []})
+    output = ["#EXTM3U"]
+    for _, _, info, metadata in combined:
+        output.extend([info, *metadata])
+    return output, report
+
+
 def atomic_write(path: Path, data: bytes) -> None:
     validate_output(path.name, data)
+    if path.name in catalog_crypto.NAMES:
+        data = catalog_crypto.encode(data, path.name)
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.name in ("vod.json", "television.m3u", "live.m3u") and path.is_file():
         try:
@@ -1181,6 +1351,7 @@ def atomic_write(path: Path, data: bytes) -> None:
         except (OSError, ValueError):
             old = None
         if old is not None:
+            old = catalog_crypto.encode(old, path.name)
             backup = path.with_name(path.name + ".previous")
             backup_temp = backup.with_suffix(backup.suffix + ".tmp")
             backup_temp.write_bytes(old)
@@ -1191,14 +1362,20 @@ def atomic_write(path: Path, data: bytes) -> None:
 
 
 def validate_output(name: str, data: bytes) -> None:
+    if name in catalog_crypto.NAMES:
+        data = catalog_crypto.decode(data, name)
     if not data.strip():
         raise ValueError(f"{name}: refusing empty output")
     if name == "vod.json":
         obj = read_json(data)
-        if not isinstance(obj, dict) or not any(eligible_site(site) for site in obj.get("sites", [])):
-            raise ValueError("vod.json: refusing empty catalog")
+        token = ACTIVE_RATING.set("validation")
+        try:
+            if not isinstance(obj, dict) or not any(eligible_site(site) for site in obj.get("sites", [])):
+                raise ValueError("vod.json: refusing empty catalog")
+        finally:
+            ACTIVE_RATING.reset(token)
     elif name in ("television.m3u", "live.m3u"):
-        if not parse_playlist(data.decode("utf-8-sig"), name):
+        if not parse_playlist(data.decode("utf-8-sig"), name, True):
             raise ValueError(f"{name}: refusing empty playlist")
 
 
@@ -1206,7 +1383,16 @@ def recover_outputs() -> None:
     for name in ("vod.json", "television.m3u", "live.m3u"):
         path = OUTPUT / name
         try:
-            validate_output(name, path.read_bytes())
+            raw = path.read_bytes()
+            validate_output(name, raw)
+            if os.environ.get("MINTV_ENCRYPT_CATALOGS", "false").lower() == "true":
+                backup = path.with_name(name + ".previous")
+                if b'"mintv-catalog"' not in raw[:256] or (
+                        backup.is_file() and b'"mintv-catalog"' not in backup.read_bytes()[:256]):
+                    try:
+                        atomic_write(path, raw)
+                    except Exception as error:
+                        raise RuntimeError("Encryption migration failed; keeping current catalog") from error
             continue
         except (OSError, ValueError):
             pass
@@ -1216,7 +1402,7 @@ def recover_outputs() -> None:
             atomic_write(path, data)
         except (OSError, ValueError):
             # An uninitialized catalog stays absent; never create an empty file.
-            if path.is_file():
+            if path.is_file() and b'"mintv-catalog"' not in path.read_bytes()[:256]:
                 os.replace(path, path.with_name(name + ".invalid"))
 
 
@@ -1228,6 +1414,8 @@ def refresh_reason(previous: dict, kind: str, minimum: int, now: dt.datetime,
     attempt = previous.get("attempts", {}).get(kind, {})
     count = result.get("availableCount", result.get("respondingApis", result.get("channelRoutes", 0)))
     low = not catalog_present or count < minimum or bool((result.get("requiredChannelCoverage") or {}).get("missing"))
+    low = low or any(value.get("belowMinimum", False)
+                     for key, value in result.get("ratingCounts", {}).items() if key in ("noadult", "adult"))
     failures = int(attempt.get("failures", 0))
     interval = min(6, 2 ** min(failures, 3)) if low or failures else 24
     try:
@@ -1247,7 +1435,10 @@ def publish(name: str, value: object) -> None:
 
 
 def main() -> int:
+    global RATING_POLICY, FEED_RATINGS
     config = json.loads(CONFIG.read_text(encoding="utf-8"))
+    RATING_POLICY = config.get("limits", {}) if config.get("ratingPolicy", {}).get("enabled") else None
+    FEED_RATINGS = dict(config.get("ratingPolicy", {}).get("feedRatings", {}))
     television_only = os.environ.get("MINTV_UPDATE_ONLY") == "television"
     recover_outputs()
     try:

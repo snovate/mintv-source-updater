@@ -36,8 +36,8 @@ not be copied into this public documentation.
 
 The updater parses only JSON catalogs, M3U and TVBox `lives[]` playlists. It never
 downloads or executes upstream JAR, JavaScript, Python, DEX or APK plugins. The
-VOD pipeline accepts only HTTP CMS APIs and filters obvious adult/advertising/
-activation entries. Television and live outputs remain separate.
+VOD pipeline accepts only HTTP CMS APIs and rejects advertising/activation
+entries. Television and live outputs remain separate.
 
 Upstream URLs are maintained in `sources.json`. Only public endpoints intended for
 personal testing should be listed. Availability and legal permissions remain the
@@ -83,3 +83,40 @@ Partial publication, full publication and failure retaining the previous file ar
 distinct in the Actions summary. Available, pending, added and retired/replaced
 counts and CCTV coverage gaps are reported. Green workflow status is not evidence
 that every category refreshed or every route is playable from every network.
+
+## Content labels and independent targets
+
+The same three catalog files carry `contentRating`: `noadult`, `adult`, or
+`unknown`. Explicit upstream categories are preferred; conflicting adult evidence
+cannot be downgraded to ordinary content. Unclassified records fail closed and
+are hidden even after unlock. Feed hints in `sources.json` are operator-maintained
+classification assertions, not proof about every upstream record.
+
+Normal available targets remain 100 VOD sources and 1000 routes each for television
+and live. Adult available targets are 20 / 100 / 100, with adult caps 50 / 500 / 500.
+The original shared totals remain 500 / 3000 / 3000, and each channel has at most
+five routes. Normal records take priority; adult records never satisfy a normal
+minimum or increase the shared cap. A shortfall triggers replenishment with backoff,
+and is reported explicitly. A target is not a promise that enough verified candidates
+exist. Individual failures do not block other records or the other rating group.
+
+## Optional catalog encryption (disabled by default)
+
+`MINTV_ENCRYPT_CATALOGS` defaults to `false`. AES-256-GCM code is present on the
+updater and Android client, but no deployment key is provided. To enable later,
+the operator supplies a Base64-encoded 32-byte key in the Actions secret
+`MINTV_CATALOG_KEY`, a nonempty key identifier in repository variable
+`MINTV_CATALOG_KEY_ID`, and builds the APK using the same two environment variables.
+Only after installing that compatible APK should the repository variable
+`MINTV_ENCRYPT_CATALOGS` be set to `true`.
+
+Each file uses an authenticated envelope with a fresh 12-byte nonce. The catalog
+name, version and key identifier are authenticated to prevent cross-file substitution.
+Backups are encrypted too when enabled. Decryption, authentication or validation
+failure preserves the client/server last-good file. Status and health reports
+are not catalog payloads and remain readable; enabling encryption does not erase
+plaintext from Git history or previously downloaded copies.
+
+Encryption obscures catalog plaintext; a key embedded in an APK can be extracted
+and does not establish exclusive authorization to that client. Password unlock
+controls visibility independently of transport encryption.

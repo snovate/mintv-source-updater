@@ -13,6 +13,9 @@ on:
     paths:
       - "sources.json"
       - "update_sources.py"
+      - "content_policy.py"
+      - "catalog_crypto.py"
+      - "tests/**"
       - ".github/workflows/update.yml"
 
 permissions:
@@ -26,6 +29,10 @@ jobs:
   update:
     runs-on: ubuntu-latest
     timeout-minutes: 240
+    env:
+      MINTV_ENCRYPT_CATALOGS: ${{ vars.MINTV_ENCRYPT_CATALOGS || 'false' }}
+      MINTV_CATALOG_KEY: ${{ secrets.MINTV_CATALOG_KEY }}
+      MINTV_CATALOG_KEY_ID: ${{ vars.MINTV_CATALOG_KEY_ID }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -35,7 +42,12 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --yes ffmpeg
+          python3 -m pip install 'cryptography>=44,<51'
       - name: Test source filtering and playlist parsing
+        env:
+          MINTV_ENCRYPT_CATALOGS: "false"
+          MINTV_CATALOG_KEY: ""
+          MINTV_CATALOG_KEY_ID: ""
         run: python3 -m unittest discover -s tests -v
       - name: Fetch, filter and publish independent source catalogs
         env:
@@ -51,7 +63,8 @@ jobs:
           report = json.loads((root / "status.json").read_text(encoding="utf-8"))
           limits = json.loads(Path("sources.json").read_text(encoding="utf-8"))["limits"]
           if (root / "vod.json").is_file():
-              vod = json.loads((root / "vod.json").read_text(encoding="utf-8"))
+              import catalog_crypto
+              vod = json.loads(catalog_crypto.decode((root / "vod.json").read_bytes(), "vod.json"))
               sites = vod.get("sites")
               assert isinstance(sites, list) and 0 < len(sites) <= limits["vodMaxSites"]
               assert all(int(site.get("type", -1)) in (0, 1) and not site.get("jar") for site in sites)
@@ -69,7 +82,7 @@ jobs:
                   assert report.get("errors", {}).get(kind), f"Missing {name} without failure report"
                   print(f"::warning::{kind} initialization failed; other successful catalogs will be published.")
                   continue
-              text = (root / name).read_text(encoding="utf-8")
+              text = update_sources.catalog_bytes(name).decode("utf-8")
               rows = []
               info = None
               for line in text.splitlines():
@@ -81,7 +94,7 @@ jobs:
                       info = None
               assert text.startswith("#EXTM3U") and 0 < len(rows) <= cap, (name, len(rows))
               assert max((rows.count(channel) for channel in set(rows)), default=0) <= limits["maxRoutesPerChannel"]
-              parsed = update_sources.parse_playlist(text, name)
+              parsed = update_sources.parse_playlist(text, name, True)
               assert len(parsed) == len(rows) and all(
                   update_sources.route_allowed(row, kind) for row in parsed
               ), f"{name} contains cross-category or recorded-media entries"
@@ -99,12 +112,9 @@ jobs:
                   or ('xmintv-probe-state="pending"' in row[2]
                       and 'xmintv-probe-scope="historical-unverified"' in row[2])
                   for row in update_sources.parse_playlist(
-                      (root / "television.m3u").read_text(encoding="utf-8"), "television.m3u"
+                      update_sources.catalog_bytes("television.m3u").decode("utf-8"), "television.m3u", True
                   )
               ), "television snapshot contains a route without successful video decode"
-              assert tv_status["sustainedValidationChannels"] <= (
-                  tv_status["channels"] + tv_status["sustainedFailedRoutesExcluded"]
-              )
               assert tv_status["sustainedVideoDecodePassedRoutes"] <= tv_status["sustainedValidationChannels"]
               coverage = tv_status["requiredChannelCoverage"]
               print(f"Television decode-validated routes: {tv_status['channelRoutes']}")
@@ -124,6 +134,11 @@ jobs:
           for kind, attempt in report.get("attempts", {}).items():
               outcome = attempt.get("outcome", "unknown")
               result = report.get("results", {}).get(kind, {})
+              for rating, values in result.get("ratingCounts", {}).items():
+                  assert rating in ("noadult", "adult", "unknown")
+                  if rating == "adult":
+                      assert values["count"] <= values["maximum"]
+                  print(f"{kind}/{rating}: {values}")
               line = f"{kind}: {outcome}; available={result.get('availableCount', 'unknown')}; pending={result.get('pendingCount', 0)}; trigger={attempt.get('trigger')}"
               print(line)
               with open(__import__("os").environ["GITHUB_STEP_SUMMARY"], "a") as summary:

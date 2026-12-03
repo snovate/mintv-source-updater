@@ -2,7 +2,8 @@
   "vodCatalogs": [
     "https://cdn.jsdelivr.net/gh/tianyue111/tvboxsource@main/tvbox_nonadult.json",
     "https://cdn.jsdelivr.net/gh/qist/tvbox@master/0821.json",
-    "https://cdn.jsdelivr.net/gh/Lightconer/tvbox-ysc-config@main/output/单仓聚合.json"
+    "https://cdn.jsdelivr.net/gh/Lightconer/tvbox-ysc-config@main/output/单仓聚合.json",
+    "https://cdn.jsdelivr.net/gh/tianyue111/tvboxsource@main/tvbox_adult.json"
   ],
   "televisionFeeds": [
     "https://testingcf.jsdelivr.net/gh/wwb521/live@main/tv.txt",
@@ -20,8 +21,27 @@
     "https://raw.githubusercontent.com/iptv-org/iptv/master/streams/cn.m3u"
   ],
   "liveFeeds": [
-    "https://cdn.jsdelivr.net/gh/tianyue111/tvboxsource@main/tvbox_nonadult.json"
+    "https://cdn.jsdelivr.net/gh/tianyue111/tvboxsource@main/tvbox_nonadult.json",
+    "https://cdn.jsdelivr.net/gh/tianyue111/tvboxsource@main/tvbox_adult.json"
   ],
+  "ratingPolicy": {
+    "enabled": true,
+    "feedRatings": {
+      "https://testingcf.jsdelivr.net/gh/wwb521/live@main/tv.txt": "noadult",
+      "https://cdn.jsdelivr.net/gh/qist/tvbox@master/tvlive.txt": "noadult",
+      "https://raw.githubusercontent.com/qist/tvbox/master/tvlive.txt": "noadult",
+      "https://cdn.jsdelivr.net/gh/qist/tvbox@master/list.m3u": "noadult",
+      "https://gitee.com/smithlo/IPV6/raw/master/playlist.txt": "noadult",
+      "https://gitee.com/lixiao-1-98/iptv/raw/master/ipv4.txt": "noadult",
+      "https://m3u.ibert.me/fmml_itv.m3u": "noadult",
+      "https://m3u.ibert.me/o_s_cn.m3u": "noadult",
+      "https://epg.pw/test_channels_china.m3u": "noadult",
+      "https://iptv-org.github.io/iptv/countries/cn.m3u": "noadult",
+      "https://raw.githubusercontent.com/fanmingming/live/main/tv/m3u/itv.m3u": "noadult",
+      "https://raw.githubusercontent.com/YueChan/Live/main/IPTV.m3u": "noadult",
+      "https://raw.githubusercontent.com/iptv-org/iptv/master/streams/cn.m3u": "noadult"
+    }
+  },
   "liveProfilePattern": "(?:huyayqk|douyuyqk|bililive|douyin|douyu|huya|bilibili|斗鱼|虎牙|抖音|哔哩)",
   "requiredTelevisionChannels": [
     "cctv1", "cctv2", "cctv3", "cctv4", "cctv5", "cctv6",
@@ -34,10 +54,16 @@
   "limits": {
     "vodMaxSites": 500,
     "vodMinSites": 100,
+    "vodAdultMaxSites": 50,
+    "vodAdultMinSites": 20,
     "televisionMaxRoutes": 3000,
     "televisionMinRoutes": 1000,
+    "televisionAdultMaxRoutes": 500,
+    "televisionAdultMinRoutes": 100,
     "liveMaxRoutes": 3000,
     "liveMinRoutes": 1000,
+    "liveAdultMaxRoutes": 500,
+    "liveAdultMinRoutes": 100,
     "maxRoutesPerChannel": 5,
     "maxProbeRoutes": 6000
   }
