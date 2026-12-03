@@ -39,3 +39,23 @@ activation entries. Television and live outputs remain separate.
 Upstream URLs are maintained in `sources.json`. Only public endpoints intended for
 personal testing should be listed. Availability and legal permissions remain the
 responsibility of the operator.
+
+## Television route validation
+
+The television pipeline requires FFmpeg to decode video for an 8-second sample
+from each candidate route before it is eligible for `output/television.m3u`.
+Audio-only routes and routes that do not yield decoded video frames fail closed.
+The fastest selected route for each channel then receives a 125-second continuous
+decode check. A route that fails this deep check is excluded; other short-decoded
+routes for that channel may remain as backups. The workflow installs FFmpeg and
+validates the decode markers on every published television route. `status.json`
+reports sustained-test results and coverage for configured CCTV channel IDs.
+
+These are point-in-time tests, not a guarantee that a route will remain available
+later or sustain a full program. Only one route per channel receives the long test;
+other listed routes have passed the short decode test. Neither duration proves the
+channel named by playlist metadata, so channel identity remains `pending` until
+independently confirmed. Missing CCTV coverage is reported explicitly; route-count/
+last-good safeguards prevent an incomplete television refresh from replacing the
+published snapshot rather than filling gaps with unverified audio or mislabeled
+sources.

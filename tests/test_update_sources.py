@@ -182,6 +182,82 @@ class SourceUpdaterTests(unittest.TestCase):
         self.assertTrue(valid)
         self.assertEqual([{"User-Agent": "TVBox/1"}] * 3, seen_headers)
 
+    def test_television_probe_requires_ffmpeg_video_frame_decode(self):
+        row = ("CCTV6", "央视", '#EXTINF:-1 tvg-id="cctv6",CCTV6',
+               ["https://media.example/audio/cctv6_2.m3u8"])
+        with mock.patch.object(UPDATER.shutil, "which", return_value="ffmpeg"), \
+                mock.patch.object(UPDATER.subprocess, "run",
+                                  return_value=mock.Mock(
+                                      returncode=0, stdout="frame=1\nout_time_us=8000000\nprogress=end\n"
+                                  )) as run:
+            valid, _ = UPDATER.probe_television_video(
+                row[3][-1], {"User-Agent": "MinTV/1"}
+            )
+        self.assertTrue(valid)
+        args = run.call_args.args[0]
+        self.assertIn("0:v:0", args)
+        self.assertIn(str(UPDATER.TELEVISION_DECODE_SAMPLE_SECONDS), args)
+        self.assertIn("https://media.example/audio/cctv6_2.m3u8", args)
+
+    def test_television_probe_fails_closed_without_decoder_or_on_decode_error(self):
+        url = "https://media.example/live.m3u8"
+        with mock.patch.object(UPDATER.shutil, "which", return_value=None):
+            self.assertFalse(UPDATER.probe_television_video(url)[0])
+        with mock.patch.object(UPDATER.shutil, "which", return_value="ffmpeg"), \
+                mock.patch.object(UPDATER.subprocess, "run",
+                                  return_value=mock.Mock(
+                                      returncode=1, stdout="frame=0\nout_time_us=0\n"
+                                  )):
+            self.assertFalse(UPDATER.probe_television_video(url)[0])
+        with mock.patch.object(UPDATER.shutil, "which", return_value="ffmpeg"), \
+                mock.patch.object(UPDATER.subprocess, "run",
+                                  return_value=mock.Mock(
+                                      returncode=0, stdout="frame=0\nout_time_us=0\n"
+                                  )):
+            self.assertFalse(UPDATER.probe_television_video(url)[0])
+        with mock.patch.object(UPDATER.shutil, "which", return_value="ffmpeg"), \
+                mock.patch.object(UPDATER.subprocess, "run",
+                                  return_value=mock.Mock(
+                                      returncode=0, stdout="frame=40\nout_time_us=2000000\n"
+                                  )):
+            self.assertFalse(UPDATER.probe_television_video(
+                url, duration_seconds=UPDATER.TELEVISION_SUSTAINED_DECODE_SECONDS
+            )[0])
+
+    def test_probe_routes_uses_video_decode_only_for_television(self):
+        row = ("CCTV6", "央视", '#EXTINF:-1 tvg-id="cctv6",CCTV6',
+               ["https://media.example/cctv6.m3u8"])
+        with mock.patch.object(UPDATER, "probe_television_video",
+                               return_value=(True, 123)) as video_probe, \
+                mock.patch.object(UPDATER, "probe_stream",
+                                  return_value=(True, 45)) as generic_probe:
+            result, _ = UPDATER.probe_routes([row], "test", "television")
+            self.assertEqual((True, 123), result[row[3][-1]])
+            video_probe.assert_called_once()
+            generic_probe.assert_not_called()
+            result, _ = UPDATER.probe_routes([row], "test", "live")
+            self.assertEqual((True, 45), result[row[3][-1]])
+            generic_probe.assert_called_once()
+
+    def test_sustained_television_probe_checks_best_selected_route_per_channel(self):
+        rows = [
+            ("CCTV1", "央视", '#EXTINF:-1 tvg-id="cctv1",CCTV1',
+             ["https://a.example/cctv1.m3u8"]),
+            ("CCTV1", "央视", '#EXTINF:-1 tvg-id="cctv1",CCTV1',
+             ["https://b.example/cctv1.m3u8"]),
+            ("CCTV2", "央视", '#EXTINF:-1 tvg-id="cctv2",CCTV2',
+             ["https://a.example/cctv2.m3u8"]),
+        ]
+        with mock.patch.object(UPDATER, "probe_television_video",
+                               return_value=(True, 125000)) as probe:
+            results = UPDATER.probe_sustained_television_routes(rows)
+        self.assertEqual(2, len(results))
+        self.assertEqual(2, probe.call_count)
+        self.assertEqual(
+            UPDATER.TELEVISION_SUSTAINED_DECODE_SECONDS,
+            probe.call_args_list[0].args[2],
+        )
+
         with mock.patch.object(UPDATER, "public_http_url", return_value=True), \
                 mock.patch.object(UPDATER, "validate_public_resolution"), \
                 mock.patch.object(
@@ -202,9 +278,36 @@ class SourceUpdaterTests(unittest.TestCase):
         self.assertNotIn("spoofed", rows[0][2])
         self.assertNotIn("token", rows[0][2])
         marked = UPDATER.mark_probe_state(rows[0], "television")
-        self.assertIn('xmintv-probe-state="media-readable"', marked[2])
+        self.assertIn('xmintv-probe-state="sampled-readable"', marked[2])
+        self.assertIn('xmintv-probe-scope="transport-sample"', marked[2])
         self.assertIn('xmintv-identity-state="pending"', marked[2])
         self.assertNotIn('xmintv-identity-state="confirmed"', marked[2])
+
+    def test_television_coverage_normalizes_cctv_aliases(self):
+        self.assertEqual(
+            "cctv6",
+            UPDATER.television_coverage_key(
+                ("CCTV-6 电影", "央视", '#EXTINF:-1 tvg-id="CCTV6",CCTV-6 电影', [])
+            ),
+        )
+        self.assertEqual(
+            "cctv13",
+            UPDATER.television_coverage_key(
+                ("CCTV13 新闻", "央视", '#EXTINF:-1,CCTV13 新闻', [])
+            ),
+        )
+
+    def test_television_probe_marker_distinguishes_decode_from_identity(self):
+        row = ("CCTV6", "央视", '#EXTINF:-1 tvg-id="cctv6",CCTV6', [])
+        marked = UPDATER.mark_probe_state(
+            row, "television", "video-decoded", "video-decode-8s"
+        )
+        self.assertIn('xmintv-probe-state="video-decoded"', marked[2])
+        self.assertIn('xmintv-probe-scope="video-decode-8s"', marked[2])
+        self.assertIn('xmintv-identity-state="pending"', marked[2])
+        live = UPDATER.mark_probe_state(row, "live")
+        self.assertIn('xmintv-probe-state="sampled-readable"', live[2])
+        self.assertNotIn("xmintv-identity-state", live[2])
 
     def test_probe_stream_rejects_recorded_mp4_as_a_live_route(self):
         with mock.patch.object(UPDATER, "fetch_probe",
@@ -226,13 +329,17 @@ class SourceUpdaterTests(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory() as temporary:
             output = Path(temporary)
+            config = output / "sources.json"
+            config.write_text(
+                '{"requiredTelevisionChannels":["cctv1"]}', encoding="utf-8"
+            )
             (output / "television.m3u").write_text(
                 "#EXTM3U\n" + old_row[2] + "\n" + old_row[3][0] + "\n",
                 encoding="utf-8",
             )
             calls = []
 
-            def fake_probe_routes(rows, label):
+            def fake_probe_routes(rows, label, kind=""):
                 calls.append((label, [UPDATER.stream_url(row) for row in rows]))
                 if label == "last-good":
                     return {UPDATER.stream_url(old_row): (False, 4000)}, [
@@ -243,15 +350,18 @@ class SourceUpdaterTests(unittest.TestCase):
                 ]
 
             with mock.patch.object(UPDATER, "OUTPUT", output), \
+                    mock.patch.object(UPDATER, "CONFIG", config), \
                     mock.patch.object(
                         UPDATER, "load_playlist_feed", return_value=([new_row], 1, 0)
                     ), \
                     mock.patch.object(UPDATER, "probe_routes", side_effect=fake_probe_routes), \
+                    mock.patch.object(UPDATER, "probe_sustained_television_routes",
+                                      return_value={new_row[3][0]: (True, 125000)}), \
                     mock.patch.object(UPDATER, "update_health_state"):
                 lines, status = UPDATER.collect_playlists(
                     ["https://feed.example/list.m3u"], 1024, 5,
                     "television.m3u", max_routes=5, min_routes=1,
-                    max_per_channel=5, max_probe_routes=10,
+                    max_per_channel=5, max_probe_routes=10, kind="television",
                 )
 
         self.assertEqual(["last-good", "new-candidates"], [call[0] for call in calls])
@@ -260,6 +370,7 @@ class SourceUpdaterTests(unittest.TestCase):
         self.assertEqual(1, status["previousRoutes"])
         self.assertEqual(0, status["previousAvailableRoutes"])
         self.assertEqual(1, status["freshAvailableRoutes"])
+        self.assertEqual(1, status["sustainedVideoDecodePassedRoutes"])
 
     def test_playlist_refresh_failure_reports_counts_and_keeps_snapshot(self):
         old_row = (
@@ -275,7 +386,7 @@ class SourceUpdaterTests(unittest.TestCase):
             original = "#EXTM3U\n" + old_row[2] + "\n" + old_row[3][0] + "\n"
             (output / "television.m3u").write_text(original, encoding="utf-8")
 
-            def fake_probe_routes(rows, label):
+            def fake_probe_routes(rows, label, kind=""):
                 if label == "last-good":
                     return {UPDATER.stream_url(old_row): (False, 4000)}, [
                         (UPDATER.stream_url(old_row), False, 4000)
@@ -298,8 +409,32 @@ class SourceUpdaterTests(unittest.TestCase):
                         "television.m3u", max_routes=5, min_routes=1,
                         max_per_channel=5, max_probe_routes=10,
                     )
-
             self.assertEqual(original, (output / "television.m3u").read_text(encoding="utf-8"))
+
+    def test_television_sustained_decode_failure_is_not_published(self):
+        row = (
+            "CCTV-6 电影", "央视", '#EXTINF:-1 tvg-id="cctv6",CCTV-6 电影',
+            ["https://media.example/cctv6.m3u8"],
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            with mock.patch.object(UPDATER, "OUTPUT", Path(temporary)), \
+                    mock.patch.object(UPDATER, "load_playlist_feed", return_value=([row], 1, 0)), \
+                    mock.patch.object(
+                        UPDATER, "probe_routes",
+                        return_value=({row[3][0]: (True, 50)}, [(row[3][0], True, 50)]),
+                    ), \
+                    mock.patch.object(
+                        UPDATER, "probe_sustained_television_routes",
+                        return_value={row[3][0]: (False, 125000)},
+                    ), \
+                    mock.patch.object(UPDATER, "update_health_state"):
+                with self.assertRaisesRegex(RuntimeError, "keeping last-good"):
+                    UPDATER.collect_playlists(
+                        ["https://feed.example/list.m3u"], 1024, 5,
+                        "television.m3u", max_routes=5, min_routes=1,
+                        max_per_channel=5, max_probe_routes=10, kind="television",
+                    )
+            self.assertFalse((Path(temporary) / "television.m3u").exists())
 
     def test_main_publishes_failure_status_when_last_good_snapshots_exist(self):
         with tempfile.TemporaryDirectory() as temporary:

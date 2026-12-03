@@ -23,6 +23,11 @@
     "https://cdn.jsdelivr.net/gh/tianyue111/tvboxsource@main/tvbox_nonadult.json"
   ],
   "liveProfilePattern": "(?:huyayqk|douyuyqk|bililive|douyin|douyu|huya|bilibili|斗鱼|虎牙|抖音|哔哩)",
+  "requiredTelevisionChannels": [
+    "cctv1", "cctv2", "cctv3", "cctv4", "cctv5", "cctv6",
+    "cctv7", "cctv8", "cctv9", "cctv10", "cctv11", "cctv12",
+    "cctv13", "cctv14", "cctv15", "cctv16", "cctv17"
+  ],
   "maxBytes": 4194304,
   "maxCatalogDepth": 2,
   "maxCatalogChildren": 24,

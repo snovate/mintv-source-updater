@@ -20,12 +20,16 @@ concurrency:
 jobs:
   update:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Install television stream decoder
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes ffmpeg
       - name: Test source filtering and playlist parsing
         run: python3 -m unittest discover -s tests -v
       - name: Fetch, filter and publish independent source catalogs
@@ -65,7 +69,38 @@ jobs:
               assert len(parsed) == len(rows) and all(
                   update_sources.route_allowed(row, kind) for row in parsed
               ), f"{name} contains cross-category or recorded-media entries"
-          json.loads((root / "status.json").read_text(encoding="utf-8"))
+          report = json.loads((root / "status.json").read_text(encoding="utf-8"))
+          tv_status = report.get("results", {}).get("television")
+          if tv_status:
+              assert tv_status["verificationScope"] == "video-decode-8s-all-routes-plus-125s-best-route-per-channel"
+              assert tv_status["videoFrameDecodePassedRoutes"] == tv_status["channelRoutes"]
+              assert all(
+                  ('xmintv-probe-state="video-decoded"' in row[2]
+                   and 'xmintv-probe-scope="video-decode-8s"' in row[2])
+                  or ('xmintv-probe-state="sustained-video-decoded"' in row[2]
+                      and 'xmintv-probe-scope="video-decode-125s"' in row[2]
+                      and 'xmintv-sustained-state="passed"' in row[2])
+                  for row in update_sources.parse_playlist(
+                      (root / "television.m3u").read_text(encoding="utf-8"), "television.m3u"
+                  )
+              ), "television snapshot contains a route without successful video decode"
+              assert tv_status["sustainedValidationChannels"] <= (
+                  tv_status["channels"] + tv_status["sustainedFailedRoutesExcluded"]
+              )
+              assert tv_status["sustainedVideoDecodePassedRoutes"] <= tv_status["sustainedValidationChannels"]
+              coverage = tv_status["requiredChannelCoverage"]
+              print(f"Television decode-validated routes: {tv_status['channelRoutes']}")
+              print(
+                  "Television sustained decode: "
+                  f"{tv_status['sustainedVideoDecodePassedRoutes']}/"
+                  f"{tv_status['sustainedValidationChannels']} channels"
+              )
+              print(f"Missing configured CCTV channels: {coverage['missing']}")
+          else:
+              assert report.get("errors", {}).get("television"), (
+                  "television was neither updated nor reported as failed"
+              )
+              print("Television update failed validation; its last-good snapshot was retained.")
           health = json.loads((root / "health-state.json").read_text(encoding="utf-8"))
           assert isinstance(health.get("routes"), dict)
           print("Validated VOD, television and live outputs.")
