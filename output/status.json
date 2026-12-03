@@ -1,58 +1,47 @@
 {
-  "updatedAt": "2026-12-02T16:26:49.729404+00:00",
+  "updatedAt": "2026-12-03T04:45:04.841514+00:00",
   "results": {
     "vod": {
-      "updatedAt": "2026-12-02T16:14:36.436017+00:00",
-      "candidateCount": 172,
-      "sourceCount": 140,
-      "retainedLastGoodCandidates": 134,
-      "respondingApis": 140,
+      "updatedAt": "2026-12-03T03:35:04.305352+00:00",
+      "candidateCount": 184,
+      "sourceCount": 152,
+      "retainedLastGoodCandidates": 140,
+      "respondingApis": 152,
       "minimumRequired": 100,
       "maximumAllowed": 500,
       "feedCount": 3,
       "failedFeeds": 0,
-      "elapsedMs": 8312
-    },
-    "television": {
-      "updatedAt": "2026-12-02T16:22:20.683572+00:00",
-      "candidateRoutes": 5244,
-      "previousRoutes": 1501,
-      "previousAvailableRoutes": 1446,
-      "freshCandidates": 3743,
-      "freshProbedRoutes": 3743,
-      "freshAvailableRoutes": 7,
-      "freshProbeSkippedByBudget": 0,
-      "channelRoutes": 1477,
-      "channels": 1402,
-      "retainedLastGoodCandidates": 1501,
-      "retiredOrReplacedPreviousRoutes": 55,
-      "minimumRequired": 1000,
-      "maximumAllowed": 3000,
-      "maximumRoutesPerChannel": 5,
-      "feedCount": 13,
-      "failedFeeds": 0,
-      "elapsedMs": 464253
+      "elapsedMs": 7713
     },
     "live": {
-      "updatedAt": "2026-12-02T16:26:49.598956+00:00",
-      "candidateRoutes": 3486,
-      "previousRoutes": 1430,
-      "previousAvailableRoutes": 1413,
-      "freshCandidates": 2056,
-      "freshProbedRoutes": 2056,
-      "freshAvailableRoutes": 571,
+      "updatedAt": "2026-12-03T04:45:04.738604+00:00",
+      "candidateRoutes": 3469,
+      "previousRoutes": 1971,
+      "previousAvailableRoutes": 1954,
+      "freshCandidates": 1498,
+      "freshProbedRoutes": 1498,
+      "freshAvailableRoutes": 364,
       "freshProbeSkippedByBudget": 0,
-      "channelRoutes": 1971,
-      "channels": 1944,
-      "retainedLastGoodCandidates": 1430,
+      "channelRoutes": 2305,
+      "channels": 2283,
+      "requiredChannelCoverage": null,
+      "videoFrameDecodePassedRoutes": null,
+      "sustainedVideoDecodePassedRoutes": null,
+      "sustainedValidationChannels": null,
+      "channelsMissingSustainedValidation": null,
+      "sustainedFailedRoutesExcluded": null,
+      "verificationScope": "transport-sample",
+      "retainedLastGoodCandidates": 1971,
       "retiredOrReplacedPreviousRoutes": 17,
       "minimumRequired": 1000,
       "maximumAllowed": 3000,
       "maximumRoutesPerChannel": 5,
       "feedCount": 1,
       "failedFeeds": 0,
-      "elapsedMs": 268885
+      "elapsedMs": 267961
     }
   },
-  "errors": {}
+  "errors": {
+    "television": "RuntimeError: television.m3u is missing required television channels cctv5,cctv16 after video decode validation; keeping last-good"
+  }
 }
