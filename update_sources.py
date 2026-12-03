@@ -1067,10 +1067,11 @@ def collect_playlists(urls: list[str], max_bytes: int, child_limit: int,
             f"feedCount={len(urls)}, failedFeeds={len(failed) + failed_children}; keeping last-good"
         )
     if kind == "television" and missing_required_channels:
-        raise RuntimeError(
-            f"{previous_name} is missing required television channels "
-            f"{','.join(missing_required_channels)} after video decode validation; keeping last-good"
-        )
+        status["coverageState"] = "partial"
+        log("television", "", "Publishing decoded routes; missing CCTV channels: "
+            + ",".join(missing_required_channels))
+    elif kind == "television":
+        status["coverageState"] = "complete"
     output = ["#EXTM3U"]
     for row in selected:
         name, group, info, metadata = mark_probe_latency(
@@ -1113,6 +1114,7 @@ def publish(name: str, value: object) -> None:
 
 def main() -> int:
     config = json.loads(CONFIG.read_text(encoding="utf-8"))
+    television_only = os.environ.get("MINTV_UPDATE_ONLY") == "television"
     max_bytes = int(config.get("maxBytes", 4 * 1024 * 1024))
     depth = int(config.get("maxCatalogDepth", 2))
     children = int(config.get("maxCatalogChildren", 24))
@@ -1127,19 +1129,22 @@ def main() -> int:
     max_probe_routes = max(1, min(MAX_PROBE_ROUTES, int(limits.get("maxProbeRoutes", MAX_PROBE_ROUTES))))
     results = {}
     errors = {}
-    try:
-        vod, status = collect_vod(config, max_bytes, depth, children, limits)
-        publish("vod.json", vod)
-        results["vod"] = status
-    except Exception as error:
-        errors["vod"] = f"{type(error).__name__}: {error}"
-        log("vod", "", errors["vod"])
+    if not television_only:
+        try:
+            vod, status = collect_vod(config, max_bytes, depth, children, limits)
+            publish("vod.json", vod)
+            results["vod"] = status
+        except Exception as error:
+            errors["vod"] = f"{type(error).__name__}: {error}"
+            log("vod", "", errors["vod"])
     playlist_policy = (
         ("television.m3u", "televisionFeeds", tv_max, tv_min, "television"),
         ("live.m3u", "liveFeeds", live_max, live_min, "live"),
     )
     live_profile_pattern = str(config.get("liveProfilePattern", ""))
     for name, field, route_limit, route_floor, kind in playlist_policy:
+        if television_only and kind != "television":
+            continue
         try:
             feeds = [str(url) for url in config.get(field, []) if isinstance(url, str)]
             playlist, status = collect_playlists(

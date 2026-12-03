@@ -331,7 +331,7 @@ class SourceUpdaterTests(unittest.TestCase):
             output = Path(temporary)
             config = output / "sources.json"
             config.write_text(
-                '{"requiredTelevisionChannels":["cctv1"]}', encoding="utf-8"
+                '{"requiredTelevisionChannels":["cctv1","cctv2"]}', encoding="utf-8"
             )
             (output / "television.m3u").write_text(
                 "#EXTM3U\n" + old_row[2] + "\n" + old_row[3][0] + "\n",
@@ -371,6 +371,8 @@ class SourceUpdaterTests(unittest.TestCase):
         self.assertEqual(0, status["previousAvailableRoutes"])
         self.assertEqual(1, status["freshAvailableRoutes"])
         self.assertEqual(1, status["sustainedVideoDecodePassedRoutes"])
+        self.assertEqual(["cctv2"], status["requiredChannelCoverage"]["missing"])
+        self.assertEqual("partial", status["coverageState"])
 
     def test_playlist_refresh_failure_reports_counts_and_keeps_snapshot(self):
         old_row = (

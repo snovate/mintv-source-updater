@@ -55,7 +55,11 @@ These are point-in-time tests, not a guarantee that a route will remain availabl
 later or sustain a full program. Only one route per channel receives the long test;
 other listed routes have passed the short decode test. Neither duration proves the
 channel named by playlist metadata, so channel identity remains `pending` until
-independently confirmed. Missing CCTV coverage is reported explicitly; route-count/
-last-good safeguards prevent an incomplete television refresh from replacing the
-published snapshot rather than filling gaps with unverified audio or mislabeled
-sources.
+independently confirmed. Missing CCTV coverage is reported explicitly and does not
+block publication of other decoded channels. The minimum route-count safeguard
+still retains the previous snapshot when too few routes pass. Missing channels
+are never filled with unverified audio or mislabeled sources.
+
+Manual runs can select `television_only` to refresh television without refreshing
+VOD or live catalogs. Push-triggered runs also refresh television only; scheduled
+runs retain the existing full-catalog update behavior.

@@ -2,6 +2,11 @@ name: Update MinTV source snapshots
 
 on:
   workflow_dispatch:
+    inputs:
+      television_only:
+        description: Refresh television only
+        type: boolean
+        default: false
   schedule:
     - cron: "17 20 * * *"
   push:
@@ -33,6 +38,8 @@ jobs:
       - name: Test source filtering and playlist parsing
         run: python3 -m unittest discover -s tests -v
       - name: Fetch, filter and publish independent source catalogs
+        env:
+          MINTV_UPDATE_ONLY: ${{ (inputs.television_only || github.event_name == 'push') && 'television' || '' }}
         run: python3 update_sources.py
       - name: Validate output files
         run: |
