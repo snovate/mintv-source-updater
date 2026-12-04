@@ -141,6 +141,44 @@ class SourceUpdaterTests(unittest.TestCase):
         self.assertIn('xmintv-probe-ms="125"', updated[2])
         self.assertNotIn('xmintv-probe-ms="9000"', updated[2])
 
+    def test_recent_success_cache_expires_and_ignores_failed_routes(self):
+        checked = UPDATER.dt.datetime(2026, 12, 4, 0, 0, tzinfo=UPDATER.dt.timezone.utc)
+        now = checked + UPDATER.dt.timedelta(hours=6)
+        identity = "https://media.example/cctv1.m3u8"
+        health = {"routes": {
+            UPDATER.health_identity("television", identity): {
+                "status": "available",
+                "lastCheckedAt": checked.isoformat(),
+                "lastLatencyMs": 321,
+            }
+        }}
+        self.assertTrue(UPDATER.recent_success("television", identity, health, now, 12))
+        self.assertFalse(UPDATER.recent_success(
+            "television", identity, health,
+            checked + UPDATER.dt.timedelta(hours=13), 12
+        ))
+        health["routes"][UPDATER.health_identity("television", identity)]["status"] = "quarantined"
+        self.assertFalse(UPDATER.recent_success("television", identity, health, now, 12))
+
+    def test_failed_route_retry_uses_bounded_backoff(self):
+        checked = UPDATER.dt.datetime(2026, 12, 4, 0, 0, tzinfo=UPDATER.dt.timezone.utc)
+        identity = "https://media.example/cctv1.m3u8"
+        key = UPDATER.health_identity("television", identity)
+        health = {"routes": {key: {
+            "status": "quarantined", "lastCheckedAt": checked.isoformat(),
+            "consecutiveFailures": 2,
+        }}}
+        self.assertTrue(UPDATER.retry_deferred(
+            "television", identity, health, checked + UPDATER.dt.timedelta(hours=1)
+        ))
+        self.assertFalse(UPDATER.retry_deferred(
+            "television", identity, health, checked + UPDATER.dt.timedelta(hours=2)
+        ))
+        health["routes"][key]["status"] = "retired"
+        self.assertTrue(UPDATER.retry_deferred(
+            "television", identity, health, checked + UPDATER.dt.timedelta(hours=23)
+        ))
+
     def test_probe_headers_reads_tvbox_and_extvlcopt_metadata(self):
         row = (
             "CCTV-1 综合",

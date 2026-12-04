@@ -65,6 +65,7 @@
     "liveAdultMaxRoutes": 500,
     "liveAdultMinRoutes": 100,
     "maxRoutesPerChannel": 5,
-    "maxProbeRoutes": 6000
+    "maxProbeRoutes": 6000,
+    "televisionRecheckHours": 12
   }
 }

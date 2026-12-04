@@ -49,6 +49,8 @@ MAX_PROBE_ROUTES = 6000
 PROBE_TIMEOUT_SECONDS = 4
 TELEVISION_DECODE_TIMEOUT_SECONDS = 15
 TELEVISION_DECODE_SAMPLE_SECONDS = 8
+TELEVISION_RECHECK_HOURS = 12
+TELEVISION_PROBE_WORKERS = 16
 RETIRE_AFTER_FAILURES = 3
 RETIRE_GRACE_HOURS = 24
 HEALTH_RETENTION_DAYS = 90
@@ -280,6 +282,53 @@ def retained_candidate(kind: str, identity: str, health: dict | None = None) -> 
     return (health if health is not None else read_health_state())["routes"].get(health_identity(kind, identity), {}).get(
         "status", "quarantined"
     ) != "retired"
+
+
+def recent_success(kind: str, identity: str, health: dict | None = None,
+                   now: dt.datetime | None = None,
+                   max_age_hours: int = TELEVISION_RECHECK_HOURS) -> bool:
+    """Reuse a recent successful probe for bounded scheduled refreshes only."""
+    record = (health if health is not None else read_health_state())["routes"].get(
+        health_identity(kind, identity), {}
+    )
+    if not isinstance(record, dict) or record.get("status") != "available":
+        return False
+    try:
+        checked = dt.datetime.fromisoformat(
+            str(record.get("lastCheckedAt", "")).replace("Z", "+00:00")
+        )
+    except (TypeError, ValueError):
+        return False
+    current = now or dt.datetime.now(dt.timezone.utc)
+    if checked.tzinfo is None:
+        checked = checked.replace(tzinfo=dt.timezone.utc)
+    age = (current - checked).total_seconds()
+    return 0 <= age <= max(0, max_age_hours) * 3600
+
+
+def retry_deferred(kind: str, identity: str, health: dict | None = None,
+                   now: dt.datetime | None = None) -> bool:
+    """Back off repeatedly failing TV routes instead of probing them every hour."""
+    record = (health if health is not None else read_health_state())["routes"].get(
+        health_identity(kind, identity), {}
+    )
+    if not isinstance(record, dict) or record.get("status") == "available":
+        return False
+    try:
+        checked = dt.datetime.fromisoformat(
+            str(record.get("lastCheckedAt", "")).replace("Z", "+00:00")
+        )
+    except (TypeError, ValueError):
+        return False
+    current = now or dt.datetime.now(dt.timezone.utc)
+    if checked.tzinfo is None:
+        checked = checked.replace(tzinfo=dt.timezone.utc)
+    age = (current - checked).total_seconds()
+    failures = max(1, int(record.get("consecutiveFailures", 1)))
+    delay_hours = 24 if record.get("status") == "retired" else min(
+        6, 2 ** (failures - 1)
+    )
+    return 0 <= age < delay_hours * 3600
 
 
 def valid_cms_response(body: bytes) -> bool:
@@ -881,7 +930,8 @@ def probe_routes(rows: list[tuple[str, str, str, list[str]]],
     measured_by_url: dict[str, tuple[bool, int]] = {}
     checks = []
     completed = 0
-    with concurrent.futures.ThreadPoolExecutor(max_workers=8 if kind == "television" else 32) as pool:
+    with concurrent.futures.ThreadPoolExecutor(
+            max_workers=TELEVISION_PROBE_WORKERS if kind == "television" else 32) as pool:
         jobs = {
             pool.submit(
                 television_quality.inspect if kind == "television" else probe_stream,
@@ -1025,7 +1075,42 @@ def _collect_playlists(urls: list[str], max_bytes: int, child_limit: int,
     # Verify the complete existing snapshot first. The configured budget then
     # applies to newly discovered candidates, so fresh routes cannot evict old
     # routes before those old routes have actually been rechecked.
-    old_results, health_checks = probe_routes(list(previous_rows.values()), "last-good", kind)
+    if kind == "television":
+        health_state = read_health_state()
+        now = dt.datetime.now(dt.timezone.utc)
+        try:
+            configured_recheck_hours = json.loads(
+                CONFIG.read_text(encoding="utf-8")
+            ).get("limits", {}).get(
+                "televisionRecheckHours", TELEVISION_RECHECK_HOURS
+            )
+            recheck_hours = max(1, int(configured_recheck_hours))
+        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            recheck_hours = TELEVISION_RECHECK_HOURS
+        recent_rows = [
+            row for row in previous_rows.values()
+            if recent_success(kind, stream_url(row), health_state, now, recheck_hours)
+        ]
+        recent_urls = {stream_url(row) for row in recent_rows}
+        old_results = {url: (True, int(health_state["routes"].get(
+            health_identity(kind, url), {}
+        ).get("lastLatencyMs", 0))) for url in recent_urls}
+        deferred_old_rows = [
+            row for row in previous_rows.values()
+            if stream_url(row) not in recent_urls
+            and retry_deferred(kind, stream_url(row), health_state, now)
+        ]
+        deferred_old_urls = {stream_url(row) for row in deferred_old_rows}
+        stale_rows = [
+            row for row in previous_rows.values()
+            if stream_url(row) not in recent_urls | deferred_old_urls
+        ]
+        probed_old, health_checks = probe_routes(stale_rows, "last-good", kind)
+        old_results.update(probed_old)
+        old_results.update({url: (False, 0) for url in deferred_old_urls})
+    else:
+        recent_urls = set()
+        old_results, health_checks = probe_routes(list(previous_rows.values()), "last-good", kind)
     previous_valid = sum(1 for valid, _ in old_results.values() if valid)
 
     rows = dict(previous_rows)
@@ -1061,7 +1146,19 @@ def _collect_playlists(urls: list[str], max_bytes: int, child_limit: int,
     fresh_budget = max(0, max_probe_routes - len(previous_rows))
     if len(fresh_rows) > fresh_budget:
         fresh_rows = fresh_rows[:fresh_budget]
-    fresh_results, fresh_checks = probe_routes(fresh_rows, "new-candidates", kind)
+    if kind == "television":
+        deferred_fresh_urls = {
+            stream_url(row) for row in fresh_rows
+            if retry_deferred(kind, stream_url(row), health_state, now)
+        }
+        rows_to_probe = [
+            row for row in fresh_rows if stream_url(row) not in deferred_fresh_urls
+        ]
+    else:
+        deferred_fresh_urls = set()
+        rows_to_probe = fresh_rows
+    fresh_results, fresh_checks = probe_routes(rows_to_probe, "new-candidates", kind)
+    fresh_results.update({url: (False, 0) for url in deferred_fresh_urls})
     health_checks.extend(fresh_checks)
     probe_results = {**old_results, **fresh_results}
     candidates = list(previous_rows.values()) + fresh_rows
@@ -1117,8 +1214,15 @@ def _collect_playlists(urls: list[str], max_bytes: int, child_limit: int,
         "candidateRoutes": len(candidates),
         "previousRoutes": len(previous_rows),
         "previousAvailableRoutes": previous_valid,
+        "recentlyVerifiedRoutesReused": len(recent_urls) if kind == "television" else 0,
+        "historicalRoutesRechecked": len(stale_rows)
+            if kind == "television" else len(previous_rows),
+        "historicalRoutesDeferredByCooldown": len(deferred_old_urls)
+            if kind == "television" else 0,
         "freshCandidates": len(rows) - len(previous_rows),
         "freshProbedRoutes": len(fresh_rows),
+        "freshActuallyProbedRoutes": len(rows_to_probe),
+        "freshProbeSkippedByCooldown": len(deferred_fresh_urls),
         "freshAvailableRoutes": sum(1 for valid, _ in fresh_results.values() if valid),
         "freshProbeSkippedByBudget": max(0, len(rows) - len(previous_rows) - len(fresh_rows)),
         "channelRoutes": len(selected),
@@ -1191,7 +1295,15 @@ def _collect_playlists(urls: list[str], max_bytes: int, child_limit: int,
             else "transport-sample",
         )
         if kind == "television" and stream_url(row) not in pending_urls:
-            info = replace_extinf_attribute(info, "xmintv-probe-scope", "short-video-quality")
+            is_cached = stream_url(row) in recent_urls and stream_url(row) not in TELEVISION_METRICS
+            info = replace_extinf_attribute(
+                info, "xmintv-probe-state",
+                "recently-verified" if is_cached else "video-decoded",
+            )
+            info = replace_extinf_attribute(
+                info, "xmintv-probe-scope",
+                "health-cache" if is_cached else "short-video-quality",
+            )
             metrics = TELEVISION_METRICS.get(stream_url(row), {})
             for key, value in metrics.items():
                 if isinstance(value, (int, float, bool)):
