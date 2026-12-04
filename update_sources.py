@@ -20,6 +20,7 @@ import socket
 import sys
 import subprocess
 import time
+import types
 import xml.etree.ElementTree as ET
 import urllib.error
 import urllib.parse
@@ -28,6 +29,8 @@ from pathlib import Path
 from contextvars import ContextVar
 from content_policy import classify, feed_hint, allocate, counts
 import catalog_crypto
+import television_quality
+TELEVISION_METRICS = {}
 
 ACTIVE_RATING = ContextVar("active_rating", default=None)
 FEED_RATINGS = {}
@@ -46,7 +49,6 @@ MAX_PROBE_ROUTES = 6000
 PROBE_TIMEOUT_SECONDS = 4
 TELEVISION_DECODE_TIMEOUT_SECONDS = 15
 TELEVISION_DECODE_SAMPLE_SECONDS = 8
-TELEVISION_SUSTAINED_DECODE_SECONDS = 125
 RETIRE_AFTER_FAILURES = 3
 RETIRE_GRACE_HOURS = 24
 HEALTH_RETENTION_DAYS = 90
@@ -69,6 +71,23 @@ def row_rating(row):
 
 def catalog_bytes(name):
     return catalog_crypto.decode((OUTPUT / name).read_bytes(), name)
+
+
+def television_baseline(name):
+    """Main and previous are candidates, never assumed playable."""
+    rows = {}
+    for suffix in ("", ".previous"):
+        try:
+            text = catalog_crypto.decode((OUTPUT / (name + suffix)).read_bytes(), name).decode("utf-8")
+            for row in parse_playlist(text, "last-good", True):
+                if row_rating(row) == "unknown" and TELEVISION_HINT.search(row[0]):
+                    info = replace_extinf_attribute(row[2], "contentRating", "noadult")
+                    row = (row[0], row[1], info, row[3])
+                if route_allowed(row, "television"):
+                    rows.setdefault((channel_key(row), stream_url(row)), row)
+        except (OSError, ValueError, RuntimeError):
+            continue
+    return list(rows.values())
 PLUGIN = re.compile(r"\.(?:jar|apk|dex|js)(?:[?#;]|$)", re.IGNORECASE)
 RECORDED_MEDIA = re.compile(
     r"\.(?:mp4|m4v|mkv|avi|mov|wmv|webm)(?:$|[?#|])",
@@ -807,11 +826,11 @@ def probe_stream(url: str, headers: dict[str, str] | None = None) -> tuple[bool,
 def probe_television_video(url: str, headers: dict[str, str] | None = None,
                            duration_seconds: int = TELEVISION_DECODE_SAMPLE_SECONDS
                            ) -> tuple[bool, int]:
-    """Require FFmpeg to continuously decode video frames for a TV sample.
+    """Require FFmpeg to decode video frames during a short TV sample.
 
     A readable HLS manifest or audio segment is insufficient evidence for a
-    television picture route. The caller chooses a short or sustained duration;
-    neither proves future availability or channel identity.
+    television picture route. This point-in-time sample does not prove future
+    availability, sustained playback or channel identity.
     """
     started = time.monotonic()
     ffmpeg = shutil.which("ffmpeg")
@@ -825,7 +844,7 @@ def probe_television_video(url: str, headers: dict[str, str] | None = None,
     if headers:
         args.extend(["-headers", "".join(f"{key}: {value}\r\n" for key, value in headers.items())])
     args.extend([
-        "-re", "-i", request_url(url), "-map", "0:v:0", "-an", "-sn",
+        "-i", request_url(url), "-map", "0:v:0", "-an", "-sn",
         "-t", str(max(1, duration_seconds)), "-f", "null", "-",
     ])
     try:
@@ -853,34 +872,6 @@ def probe_television_video(url: str, headers: dict[str, str] | None = None,
     return valid, int((time.monotonic() - started) * 1000)
 
 
-def probe_sustained_television_routes(
-        rows: list[tuple[str, str, str, list[str]]]
-        ) -> dict[str, tuple[bool, int]]:
-    """Deep-check the fastest selected route for every channel for ~2 minutes."""
-    first_by_channel: dict[str, tuple[str, str, str, list[str]]] = {}
-    for row in rows:
-        first_by_channel.setdefault(channel_key(row), row)
-    if not first_by_channel:
-        return {}
-    results = {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=32) as pool:
-        jobs = {
-            pool.submit(
-                probe_television_video, stream_url(row), probe_headers(row),
-                TELEVISION_SUSTAINED_DECODE_SECONDS,
-            ): row for row in first_by_channel.values()
-        }
-        for future in concurrent.futures.as_completed(jobs):
-            row = jobs[future]
-            try:
-                results[stream_url(row)] = future.result()
-            except Exception:
-                results[stream_url(row)] = (
-                    False, (TELEVISION_SUSTAINED_DECODE_SECONDS + TELEVISION_DECODE_TIMEOUT_SECONDS) * 1000
-                )
-    return results
-
-
 def probe_routes(rows: list[tuple[str, str, str, list[str]]],
                  label: str, kind: str = ""
                  ) -> tuple[dict[str, tuple[bool, int]], list[tuple[str, bool, int]]]:
@@ -890,11 +881,12 @@ def probe_routes(rows: list[tuple[str, str, str, list[str]]],
     measured_by_url: dict[str, tuple[bool, int]] = {}
     checks = []
     completed = 0
-    with concurrent.futures.ThreadPoolExecutor(max_workers=32) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8 if kind == "television" else 32) as pool:
         jobs = {
             pool.submit(
-                probe_television_video if kind == "television" else probe_stream,
-                stream_url(row), probe_headers(row),
+                television_quality.inspect if kind == "television" else probe_stream,
+                *([types.SimpleNamespace(**globals()), stream_url(row), probe_headers(row)]
+                  if kind == "television" else [stream_url(row), probe_headers(row)]),
             ): row
             for row in rows
         }
@@ -902,7 +894,10 @@ def probe_routes(rows: list[tuple[str, str, str, list[str]]],
             row = jobs[future]
             url = stream_url(row)
             try:
-                valid, elapsed = future.result()
+                result = future.result()
+                valid, elapsed = result[:2]
+                if kind == "television":
+                    TELEVISION_METRICS[url] = result[2]
             except Exception:
                 valid, elapsed = False, PROBE_TIMEOUT_SECONDS * 1000
             measured_by_url[url] = (valid, elapsed)
@@ -990,8 +985,8 @@ def mark_probe_latency(row: tuple[str, str, str, list[str]], elapsed: int
 
 
 def mark_probe_state(row: tuple[str, str, str, list[str]], kind: str,
-                     probe_state: str = "sampled-readable", probe_scope: str = "transport-sample",
-                     sustained_state: str = ""
+                     probe_state: str = "sampled-readable",
+                     probe_scope: str = "transport-sample"
                      ) -> tuple[str, str, str, list[str]]:
     """Expose the server check level separately from semantic identity proof."""
     name, group, info, metadata = row
@@ -999,8 +994,6 @@ def mark_probe_state(row: tuple[str, str, str, list[str]], kind: str,
     info = replace_extinf_attribute(info, "xmintv-probe-scope", probe_scope)
     if kind == "television":
         info = replace_extinf_attribute(info, "xmintv-identity-state", "pending")
-        if sustained_state:
-            info = replace_extinf_attribute(info, "xmintv-sustained-state", sustained_state)
     return name, group, info, metadata
 
 
@@ -1012,11 +1005,15 @@ def _collect_playlists(urls: list[str], max_bytes: int, child_limit: int,
                       kind: str = "",
                       live_profile_pattern: str = "") -> tuple[list[str], dict]:
     started = time.monotonic()
+    if kind == "television":
+        TELEVISION_METRICS.clear()
     previous_rows: dict[tuple[str, str], tuple[str, str, str, list[str]]] = {}
-    existing_snapshot = (OUTPUT / previous_name).is_file()
+    existing_snapshot = (OUTPUT / previous_name).is_file() or (
+        kind == "television" and (OUTPUT / (previous_name + ".previous")).is_file())
     if existing_snapshot:
         try:
-            for row in parse_playlist(catalog_bytes(previous_name).decode("utf-8"), "last-good"):
+            for row in (television_baseline(previous_name) if kind == "television" else
+                        parse_playlist(catalog_bytes(previous_name).decode("utf-8"), "last-good")):
                 if kind and not route_allowed(row, kind):
                     continue
                 key = (channel_key(row), stream_url(row))
@@ -1069,20 +1066,9 @@ def _collect_playlists(urls: list[str], max_bytes: int, child_limit: int,
     probe_results = {**old_results, **fresh_results}
     candidates = list(previous_rows.values()) + fresh_rows
     selected = select_playlist_routes(candidates, probe_results, max_routes, max_per_channel)
-    sustained_results = probe_sustained_television_routes(selected) if kind == "television" else {}
     if kind == "television":
-        health_checks.extend(
-            (url, valid, elapsed) for url, (valid, elapsed) in sustained_results.items()
-        )
-        sustained_failed_urls = {
-            url for url, (valid, _) in sustained_results.items() if not valid
-        }
-        selected = [row for row in selected if stream_url(row) not in sustained_failed_urls]
-        selected.sort(key=lambda row: (
-            channel_key(row),
-            (0 if sustained_results.get(stream_url(row), (False, 0))[0]
-             else 2 if stream_url(row) in sustained_results else 1),
-        ))
+        selected = television_quality.rank(types.SimpleNamespace(**globals()), candidates, probe_results,
+                                           max_routes, max_per_channel, TELEVISION_METRICS)
     update_health_state(
         previous_name.removesuffix(".m3u"),
         health_checks,
@@ -1093,11 +1079,11 @@ def _collect_playlists(urls: list[str], max_bytes: int, child_limit: int,
     pending_rows = [
         row for row in previous_rows.values()
         if stream_url(row) not in verified_urls
-        and stream_url(row) not in sustained_results
         and retained_candidate(kind or previous_name.removesuffix(".m3u"), stream_url(row), health)
     ]
     # Newly successful routes take capacity first; old temporary failures use the rest.
     pending_urls = {stream_url(row) for row in pending_rows}
+    verified_selection = list(selected)
     selected = select_playlist_routes(
         selected + pending_rows,
         {**{url: (True, 2**40) for url in pending_urls},
@@ -1105,6 +1091,10 @@ def _collect_playlists(urls: list[str], max_bytes: int, child_limit: int,
             for row in selected}},
         max_routes, max_per_channel,
     )
+    if kind == "television":
+        # Preserve quality/diversity ranking; pending history only fills unused capacity.
+        selected = verified_selection + [r for r in selected if stream_url(r) in pending_urls]
+        selected = selected[:max_routes]
     configured_channels = []
     if kind == "television":
         try:
@@ -1147,21 +1137,14 @@ def _collect_playlists(urls: list[str], max_bytes: int, child_limit: int,
             (channel_key(row), stream_url(row)) for row in selected
         }),
         "outcome": "partial" if failed or pending_rows or verified_count < min_routes else "complete",
-        "sustainedVideoDecodePassedRoutes": sum(
-            1 for valid, _ in sustained_results.values() if valid
-        ) if kind == "television" else None,
-        "sustainedValidationChannels": len(sustained_results) if kind == "television" else None,
-        "channelsMissingSustainedValidation": len(
-            {channel_key(row) for row in selected}
-            - {
-                channel_key(row) for row in selected
-                if sustained_results.get(stream_url(row), (False, 0))[0]
-            }
-        ) if kind == "television" else None,
-        "sustainedFailedRoutesExcluded": sum(
-            1 for valid, _ in sustained_results.values() if not valid
-        ) if kind == "television" else None,
-        "verificationScope": "video-decode-8s-all-routes-plus-125s-best-route-per-channel"
+        "qualityLimits": {
+            "continuousDecode": "not-performed",
+            "interpretation": (
+                "short decode and bounded segment samples indicate current readability only; "
+                "they do not guarantee future stability, content identity, or uninterrupted playback"
+            ),
+        } if kind == "television" else None,
+        "verificationScope": "short-video-decode-and-bounded-hls-quality"
             if kind == "television"
             else "transport-sample",
         "retainedLastGoodCandidates": len(previous_rows),
@@ -1173,6 +1156,14 @@ def _collect_playlists(urls: list[str], max_bytes: int, child_limit: int,
         "failedFeeds": len(failed) + failed_children,
         "elapsedMs": int((time.monotonic() - started) * 1000),
     }
+    if kind == "television":
+        status["quality"] = {url: TELEVISION_METRICS.get(url, {}) for url in verified_urls}
+        status["routeDecisions"] = [
+            {"channel": channel_key(row), "url": stream_url(row),
+             "decision": "verified" if stream_url(row) in verified_urls else
+                         "pending" if stream_url(row) in pending_urls else
+                         "retired" if not retained_candidate(kind, stream_url(row), health) else "capacity-or-quality"}
+            for row in candidates]
     if not verified_count:
         raise RuntimeError(
             f"{previous_name} has no successfully validated routes; "
@@ -1195,21 +1186,19 @@ def _collect_playlists(urls: list[str], max_bytes: int, child_limit: int,
             row, probe_results.get(stream_url(row), (False, -1))[1]
         )
         name, group, info, metadata = mark_probe_state(
-            (name, group, info, metadata), kind,
-            ("sustained-video-decoded"
-             if sustained_results.get(stream_url(row), (False, 0))[0]
-             else "video-decoded") if kind == "television" else "sampled-readable",
-            ("video-decode-125s"
-             if sustained_results.get(stream_url(row), (False, 0))[0]
-             else "video-decode-8s") if kind == "television" else "transport-sample",
-            ("passed" if sustained_results[stream_url(row)][0] else "failed")
-            if kind == "television" and stream_url(row) in sustained_results
-            else ("not-selected" if kind == "television" else ""),
+            (name, group, info, metadata), kind, "video-decoded" if kind == "television"
+            else "sampled-readable", "short-video-quality" if kind == "television"
+            else "transport-sample",
         )
+        if kind == "television" and stream_url(row) not in pending_urls:
+            info = replace_extinf_attribute(info, "xmintv-probe-scope", "short-video-quality")
+            metrics = TELEVISION_METRICS.get(stream_url(row), {})
+            for key, value in metrics.items():
+                if isinstance(value, (int, float, bool)):
+                    info = replace_extinf_attribute(info, "xmintv-" + key.lower(), str(value).lower())
         if stream_url(row) in pending_urls:
             info = replace_extinf_attribute(info, "xmintv-probe-state", "pending")
             info = replace_extinf_attribute(info, "xmintv-probe-scope", "historical-unverified")
-            info = replace_extinf_attribute(info, "xmintv-sustained-state", "not-tested")
         # Ensure a source's group metadata is present without changing the rest of
         # its EXTINF attributes.
         if "group-title=" not in info:
@@ -1280,7 +1269,8 @@ def collect_playlists(urls, max_bytes, child_limit, previous_name,
     adult_min = int(RATING_POLICY.get(kind + "AdultMinRoutes", 100))
     prior = []
     try:
-        prior = parse_playlist(catalog_bytes(previous_name).decode("utf-8"), "last-good", True)
+        prior = (television_baseline(previous_name) if kind == "television" else
+                 parse_playlist(catalog_bytes(previous_name).decode("utf-8"), "last-good", True))
     except Exception:
         pass
     combined, reports, failures = [], {}, {}
@@ -1299,7 +1289,6 @@ def collect_playlists(urls, max_bytes, child_limit, previous_name,
                 if row_rating(row) == label and retained_candidate(kind, stream_url(row)):
                     info = replace_extinf_attribute(row[2], "xmintv-probe-state", "pending")
                     info = replace_extinf_attribute(info, "xmintv-probe-scope", "historical-unverified")
-                    info = replace_extinf_attribute(info, "xmintv-sustained-state", "not-tested")
                     combined.append((row[0], row[1], info, row[3]))
         finally:
             ACTIVE_RATING.reset(token)
@@ -1328,10 +1317,14 @@ def collect_playlists(urls, max_bytes, child_limit, previous_name,
                             for label in ("noadult", "adult")) else "complete")
     if kind == "television":
         report["videoFrameDecodePassedRoutes"] = sum(entry["available"] for entry in rating_counts.values())
-        report["verificationScope"] = "video-decode-8s-all-routes-plus-125s-best-route-per-channel"
-        for field in ("sustainedValidationChannels", "sustainedFailedRoutesExcluded",
-                      "sustainedVideoDecodePassedRoutes"):
-            report[field] = sum(part.get(field, 0) for part in reports.values())
+        report["verificationScope"] = "short-video-decode-and-bounded-hls-quality"
+        report["qualityLimits"] = {
+            "continuousDecode": "not-performed",
+            "interpretation": (
+                "short decode and bounded segment samples indicate current readability only; "
+                "they do not guarantee future stability, channel identity, or uninterrupted playback"
+            ),
+        }
         report.setdefault("requiredChannelCoverage", {"missing": []})
     output = ["#EXTM3U"]
     for _, _, info, metadata in combined:

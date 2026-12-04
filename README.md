@@ -45,25 +45,25 @@ responsibility of the operator.
 
 ## Television route validation
 
-The television pipeline requires FFmpeg to decode video for an 8-second sample
-from each candidate route before it is eligible for `output/television.m3u`.
-Audio-only routes and routes that do not yield decoded video frames fail closed.
-The fastest selected route for each channel then receives a 125-second continuous
-decode check. A route that fails this deep check is excluded; other short-decoded
-routes for that channel may remain as backups. The workflow installs FFmpeg and
-validates the decode markers on every published television route. `status.json`
-reports sustained-test results and coverage for configured CCTV channel IDs.
+The television pipeline merges the primary catalog and its `.previous` snapshot,
+rechecks prior routes, and independently probes new candidates. A bounded inspection
+samples available low/mid/high HLS renditions, checks recent media segments and
+throughput headroom, and uses a short FFmpeg video-frame decode. Audio-only routes
+and routes that yield no video frames fail. If a master playlist is retained, its
+original adaptive URL is preserved; a working CCTV4-style adaptive source is a
+useful optional pattern, not a requirement for every channel. Up to five routes
+per channel are selected where candidates permit, balancing measured headroom,
+lower-bitrate fallbacks, prior health and host diversity.
 
-These are point-in-time tests, not a guarantee that a route will remain available
-later or sustain a full program. Only one route per channel receives the long test;
-other listed routes have passed the short decode test. Neither duration proves the
-channel named by playlist metadata, so channel identity remains `pending` until
-independently confirmed. Missing CCTV coverage is reported explicitly and does not
-block publication of other decoded channels. Minimum counts trigger replenishment,
-never veto partial successful updates. Historical temporary failures may remain
-explicitly marked `pending` / `historical-unverified`; they do not count as verified.
-Routes failing the sustained video test are excluded immediately. Neither pending
-routes nor missing channels are presented as successfully decoded.
+These are point-in-time tests, not a guarantee of future availability, sustained
+playback, or the identity of the channel named by metadata. Channel identity stays
+pending until independently confirmed. Missing CCTV1–17 and domestic satellite
+coverage is explicitly reported and does not block publication of other successful
+routes. Minimum counts trigger replenishment, never veto partial successful updates.
+Historical temporary failures may remain marked `pending` /
+`historical-unverified`; they do not count as verified. The updater does not run a
+125-second decode per channel: stability is improved by route diversity, bitrate
+headroom, lower-rate fallback choices, and subsequent independent refreshes.
 
 Manual runs can select `television_only` to refresh television without refreshing
 VOD or live catalogs. Other manual/push runs update all three catalogs independently.

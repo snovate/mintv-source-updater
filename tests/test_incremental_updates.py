@@ -62,9 +62,7 @@ class IncrementalUpdateTests(unittest.TestCase):
                 mock.patch.object(UPDATER, "OUTPUT", Path(temp)), \
                 mock.patch.object(UPDATER, "load_playlist_feed", return_value=([row], 1, 0)), \
                 mock.patch.object(UPDATER, "probe_routes", return_value=(
-                    {row[3][0]: (True, 25)}, [(row[3][0], True, 25)])), \
-                mock.patch.object(UPDATER, "probe_sustained_television_routes",
-                                  return_value={row[3][0]: (True, 125000)}):
+                    {row[3][0]: (True, 25)}, [(row[3][0], True, 25)])):
             lines, status = UPDATER.collect_playlists(
                 ["https://feed.example/list"], 10000, 5, "television.m3u",
                 min_routes=1000, kind="television")

@@ -15,6 +15,7 @@ on:
       - "update_sources.py"
       - "content_policy.py"
       - "catalog_crypto.py"
+      - "television_quality.py"
       - "tests/**"
       - ".github/workflows/update.yml"
 
@@ -101,28 +102,20 @@ jobs:
           report = json.loads((root / "status.json").read_text(encoding="utf-8"))
           tv_status = report.get("results", {}).get("television")
           if tv_status and not report.get("errors", {}).get("television"):
-              assert tv_status["verificationScope"] == "video-decode-8s-all-routes-plus-125s-best-route-per-channel"
+              assert tv_status["verificationScope"] == "short-video-decode-and-bounded-hls-quality"
               assert tv_status["videoFrameDecodePassedRoutes"] + tv_status.get("pendingCount", 0) == tv_status["channelRoutes"]
               assert all(
                   ('xmintv-probe-state="video-decoded"' in row[2]
-                   and 'xmintv-probe-scope="video-decode-8s"' in row[2])
-                  or ('xmintv-probe-state="sustained-video-decoded"' in row[2]
-                      and 'xmintv-probe-scope="video-decode-125s"' in row[2]
-                      and 'xmintv-sustained-state="passed"' in row[2])
+                   and 'xmintv-probe-scope="short-video-quality"' in row[2])
                   or ('xmintv-probe-state="pending"' in row[2]
                       and 'xmintv-probe-scope="historical-unverified"' in row[2])
                   for row in update_sources.parse_playlist(
                       update_sources.catalog_bytes("television.m3u").decode("utf-8"), "television.m3u", True
                   )
               ), "television snapshot contains a route without successful video decode"
-              assert tv_status["sustainedVideoDecodePassedRoutes"] <= tv_status["sustainedValidationChannels"]
               coverage = tv_status["requiredChannelCoverage"]
               print(f"Television decode-validated routes: {tv_status['channelRoutes']}")
-              print(
-                  "Television sustained decode: "
-                  f"{tv_status['sustainedVideoDecodePassedRoutes']}/"
-                  f"{tv_status['sustainedValidationChannels']} channels"
-              )
+              print(f"Continuous decode: {tv_status['qualityLimits']['continuousDecode']}")
               print(f"Missing configured CCTV channels: {coverage['missing']}")
           else:
               assert report.get("errors", {}).get("television"), (
