@@ -75,6 +75,7 @@ jobs:
           import sys
           sys.path.insert(0, ".")
           import update_sources
+          television_text = None
           for name, kind, floor, cap in (
               ("television.m3u", "television", limits["televisionMinRoutes"], limits["televisionMaxRoutes"]),
               ("live.m3u", "live", limits["liveMinRoutes"], limits["liveMaxRoutes"]),
@@ -84,6 +85,8 @@ jobs:
                   print(f"::warning::{kind} initialization failed; other successful catalogs will be published.")
                   continue
               text = update_sources.catalog_bytes(name).decode("utf-8")
+              if kind == "television":
+                  television_text = text
               rows = []
               info = None
               for line in text.splitlines():
@@ -115,15 +118,17 @@ jobs:
           report = json.loads((root / "status.json").read_text(encoding="utf-8"))
           tv_status = report.get("results", {}).get("television")
           if tv_status and not report.get("errors", {}).get("television"):
-              assert tv_status["verificationScope"] == "short-video-decode-and-bounded-hls-quality"
+              assert tv_status["verificationScope"] == "playable-video-frame-and-bounded-hls-quality"
+              assert tv_status["pendingCount"] == 0
               assert tv_status["videoFrameDecodePassedRoutes"] + tv_status.get("pendingCount", 0) == tv_status["channelRoutes"]
+              assert television_text is not None
+              assert tv_status["version"] in television_text.splitlines()[0]
+              assert tv_status["contentSha256"] in television_text.splitlines()[0]
               assert all(
                   ('xmintv-probe-state="video-decoded"' in row[2]
                    and 'xmintv-probe-scope="short-video-quality"' in row[2])
                   or ('xmintv-probe-state="recently-verified"' in row[2]
                       and 'xmintv-probe-scope="health-cache"' in row[2])
-                  or ('xmintv-probe-state="pending"' in row[2]
-                      and 'xmintv-probe-scope="historical-unverified"' in row[2])
                   for row in update_sources.parse_playlist(
                       update_sources.catalog_bytes("television.m3u").decode("utf-8"), "television.m3u", True
                   )

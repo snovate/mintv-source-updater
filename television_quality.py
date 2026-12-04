@@ -2,6 +2,25 @@
 import re
 import time
 import urllib.parse
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class ProbeResult:
+    available: bool
+    elapsed_ms: int
+    details: dict
+
+
+class TelevisionRouteProbe:
+    """Single availability gate for all television routes."""
+
+    def __init__(self, api):
+        self.api = api
+
+    def probe(self, url, headers):
+        available, elapsed_ms, details = _inspect(self.api, url, headers)
+        return ProbeResult(available, elapsed_ms, details)
 
 
 def attributes(line):
@@ -22,13 +41,14 @@ def variants(text, base):
     return sorted(set(result))
 
 
-def inspect(api, url, headers):
+def _inspect(api, url, headers):
     """Short video decode plus bounded segment samples; measurements are not a guarantee."""
     started = time.monotonic()
     deadline = started + 18
     metrics = {"adaptive": False, "variants": 0, "sampledVariants": 0}
     try:
         body, _ = api.fetch_probe(url, headers=headers)
+        metrics["responseMs"] = int((time.monotonic() - started) * 1000)
         text = body.decode("utf-8-sig", errors="replace")
         options = variants(text, url)
         metrics.update(adaptive=bool(options), variants=len(options))
@@ -41,7 +61,7 @@ def inspect(api, url, headers):
             sample = sample_playlist(api, child, headers, bandwidth)
             if sample:
                 good.append((bandwidth, child, sample))
-        if not good:
+        if not good or len(good) != len(choices):
             return False, int((time.monotonic()-started)*1000), metrics
         # Never assert that a master is good merely because one sampled
         # rendition works; the original master remains the adaptive URL.
@@ -65,6 +85,12 @@ def inspect(api, url, headers):
     except Exception as error:
         metrics["failure"] = type(error).__name__
         return False, int((time.monotonic()-started)*1000), metrics
+
+
+def inspect(api, url, headers):
+    """Compatibility tuple for existing callers and focused tests."""
+    result = TelevisionRouteProbe(api).probe(url, headers)
+    return result.available, result.elapsed_ms, result.details
 
 
 def sample_playlist(api, url, headers, bandwidth):
@@ -107,20 +133,12 @@ def sample_playlist(api, url, headers, bandwidth):
 
 
 def rank(api, rows, results, cap, per_channel, metrics):
-    """Channel coverage first; five routes balance low bitrate and independent hosts."""
+    """Select playable routes per channel, preferring response speed and host diversity."""
     groups = {}
     for row in rows:
         url = api.stream_url(row)
         if results.get(url, (False, 0))[0]:
             groups.setdefault(api.channel_key(row), {})[url] = row
-            fallback_url = metrics.get(url, {}).get("lowRateFallbackUrl")
-            if fallback_url and fallback_url != url:
-                fallback_row = (row[0], row[1], row[2], row[3][:-1] + [fallback_url])
-                groups.setdefault(api.channel_key(row), {})[fallback_url] = fallback_row
-                results.setdefault(fallback_url, results[url])
-                metrics.setdefault(fallback_url, {
-                    **metrics[url], "adaptive": False, "fallbackForMaster": True,
-                })
     chosen = {}
     health = api.read_health_state().get("routes", {})
     for channel, values in groups.items():
@@ -128,20 +146,16 @@ def rank(api, rows, results, cap, per_channel, metrics):
             url = api.stream_url(row)
             m = metrics.get(url, {})
             h = health.get(api.health_identity("television", url), {})
-            return (m.get("bandwidthLimited", False), h.get("consecutiveFailures", 0),
-                    -min(m.get("headroom", 0), 10), not m.get("adaptive", False),
-                    results[url][1])
+            return (m.get("responseMs", results[url][1]), h.get("consecutiveFailures", 0),
+                    m.get("bandwidthLimited", False),
+                    -min(m.get("headroom", 0), 10), not m.get("adaptive", False))
         remaining = sorted(values.values(), key=score)
         selected = [remaining.pop(0)]
-        # Reserve a low-rate fallback when that information was actually measured.
-        low = [r for r in remaining if metrics.get(api.stream_url(r), {}).get("bitrate", 0) > 0]
-        if low and per_channel > 1:
-            row = min(low, key=lambda r: metrics[api.stream_url(r)]["bitrate"])
-            selected.append(row)
-            remaining.remove(row)
         while remaining and len(selected) < per_channel:
             hosts = {urllib.parse.urlsplit(api.stream_url(r)).hostname for r in selected}
-            row = min(remaining, key=lambda r: (urllib.parse.urlsplit(api.stream_url(r)).hostname in hosts, score(r)))
+            row = min(remaining, key=lambda r: (
+                score(r), urllib.parse.urlsplit(api.stream_url(r)).hostname in hosts
+            ))
             selected.append(row)
             remaining.remove(row)
         chosen[channel] = selected

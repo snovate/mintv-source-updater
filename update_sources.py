@@ -934,7 +934,7 @@ def probe_routes(rows: list[tuple[str, str, str, list[str]]],
             max_workers=TELEVISION_PROBE_WORKERS if kind == "television" else 32) as pool:
         jobs = {
             pool.submit(
-                television_quality.inspect if kind == "television" else probe_stream,
+                probe_television_route if kind == "television" else probe_stream,
                 *([types.SimpleNamespace(**globals()), stream_url(row), probe_headers(row)]
                   if kind == "television" else [stream_url(row), probe_headers(row)]),
             ): row
@@ -956,6 +956,12 @@ def probe_routes(rows: list[tuple[str, str, str, list[str]]],
             if completed % 250 == 0 or completed == len(rows):
                 log("probe", "", f"{label} {completed}/{len(rows)} completed")
     return measured_by_url, checks
+
+
+def probe_television_route(api, url: str, headers: dict[str, str]) -> tuple[bool, int, dict]:
+    """Keep one detector contract between candidate, history and retry probes."""
+    result = television_quality.TelevisionRouteProbe(api).probe(url, headers)
+    return result.available, result.elapsed_ms, result.details
 
 
 def select_playlist_routes(rows: list[tuple[str, str, str, list[str]]],
@@ -986,6 +992,18 @@ def select_playlist_routes(rows: list[tuple[str, str, str, list[str]]],
         if len(result) >= max_routes:
             break
     return result
+
+
+def fair_channel_order(rows: list[tuple[str, str, str, list[str]]]
+                       ) -> list[tuple[str, str, str, list[str]]]:
+    """Interleave routes so a bounded probe batch covers more channels."""
+    groups: dict[str, list[tuple[str, str, str, list[str]]]] = {}
+    for row in rows:
+        groups.setdefault(channel_key(row), []).append(row)
+    ordered = []
+    for index in range(max((len(group) for group in groups.values()), default=0)):
+        ordered.extend(group[index] for group in groups.values() if index < len(group))
+    return ordered
 
 
 def cap_playlist_snapshot(text: str, max_routes: int,
@@ -1045,6 +1063,17 @@ def mark_probe_state(row: tuple[str, str, str, list[str]], kind: str,
     if kind == "television":
         info = replace_extinf_attribute(info, "xmintv-identity-state", "pending")
     return name, group, info, metadata
+
+
+def stamp_playlist(output: list[str], status: dict) -> list[str]:
+    content_hash = hashlib.sha256(("\n".join(output[1:]) + "\n").encode("utf-8")).hexdigest()
+    status["version"] = content_hash[:16]
+    status["contentSha256"] = content_hash
+    output[0] = (
+        f'#EXTM3U xmintv-version="{status["version"]}" '
+        f'xmintv-content-sha256="{content_hash}"'
+    )
+    return output
 
 
 def _collect_playlists(urls: list[str], max_bytes: int, child_limit: int,
@@ -1143,6 +1172,8 @@ def _collect_playlists(urls: list[str], max_bytes: int, child_limit: int,
         row for key, row in rows.items()
         if key not in previous_rows
     ]
+    if kind == "television":
+        fresh_rows = fair_channel_order(fresh_rows)
     fresh_budget = max(0, max_probe_routes - len(previous_rows))
     if len(fresh_rows) > fresh_budget:
         fresh_rows = fresh_rows[:fresh_budget]
@@ -1173,25 +1204,20 @@ def _collect_playlists(urls: list[str], max_bytes: int, child_limit: int,
     verified_urls = {stream_url(row) for row in selected}
     verified_count = len(selected)
     health = read_health_state()
-    pending_rows = [
+    pending_rows = [] if kind == "television" else [
         row for row in previous_rows.values()
         if stream_url(row) not in verified_urls
         and retained_candidate(kind or previous_name.removesuffix(".m3u"), stream_url(row), health)
     ]
-    # Newly successful routes take capacity first; old temporary failures use the rest.
     pending_urls = {stream_url(row) for row in pending_rows}
-    verified_selection = list(selected)
-    selected = select_playlist_routes(
-        selected + pending_rows,
-        {**{url: (True, 2**40) for url in pending_urls},
-         **{stream_url(row): (True, probe_results.get(stream_url(row), (True, 0))[1])
-            for row in selected}},
-        max_routes, max_per_channel,
-    )
-    if kind == "television":
-        # Preserve quality/diversity ranking; pending history only fills unused capacity.
-        selected = verified_selection + [r for r in selected if stream_url(r) in pending_urls]
-        selected = selected[:max_routes]
+    if pending_rows:
+        selected = select_playlist_routes(
+            selected + pending_rows,
+            {**{url: (True, 2**40) for url in pending_urls},
+             **{stream_url(row): (True, probe_results.get(stream_url(row), (True, 0))[1])
+                for row in selected}},
+            max_routes, max_per_channel,
+        )
     configured_channels = []
     if kind == "television":
         try:
@@ -1201,6 +1227,10 @@ def _collect_playlists(urls: list[str], max_bytes: int, child_limit: int,
         except (OSError, json.JSONDecodeError):
             configured_channels = []
     coverage_counts: dict[str, int] = {}
+    channel_candidate_counts: dict[str, int] = {}
+    for row in candidates:
+        coverage_key = television_coverage_key(row)
+        channel_candidate_counts[coverage_key] = channel_candidate_counts.get(coverage_key, 0) + 1
     for row in selected:
         if stream_url(row) in pending_urls:
             continue
@@ -1232,6 +1262,21 @@ def _collect_playlists(urls: list[str], max_bytes: int, child_limit: int,
             "present": [channel for channel in configured_channels if coverage_counts.get(channel, 0)],
             "missing": missing_required_channels,
         } if kind == "television" else None,
+        "routeCoverage": {
+            "targetPerChannel": max_per_channel,
+            "channelsWithTarget": sum(
+                1 for channel, count in channel_candidate_counts.items()
+                if coverage_counts.get(channel, 0) >= max_per_channel
+            ),
+            "channelsBelowTarget": {
+                channel: {
+                    "playable": coverage_counts.get(channel, 0),
+                    "candidates": count,
+                }
+                for channel, count in channel_candidate_counts.items()
+                if coverage_counts.get(channel, 0) < max_per_channel
+            },
+        } if kind == "television" else None,
         "videoFrameDecodePassedRoutes": verified_count if kind == "television" else None,
         "availableCount": verified_count,
         "pendingCount": sum(stream_url(row) in pending_urls for row in selected),
@@ -1242,13 +1287,13 @@ def _collect_playlists(urls: list[str], max_bytes: int, child_limit: int,
         }),
         "outcome": "partial" if failed or pending_rows or verified_count < min_routes else "complete",
         "qualityLimits": {
-            "continuousDecode": "not-performed",
+            "continuousDecode": "sampled-only",
             "interpretation": (
-                "short decode and bounded segment samples indicate current readability only; "
-                "they do not guarantee future stability, content identity, or uninterrupted playback"
+                "only routes that passed the bounded video-frame decode are published; "
+                "continuous playback is not guaranteed"
             ),
         } if kind == "television" else None,
-        "verificationScope": "short-video-decode-and-bounded-hls-quality"
+        "verificationScope": "playable-video-frame-and-bounded-hls-quality"
             if kind == "television"
             else "transport-sample",
         "retainedLastGoodCandidates": len(previous_rows),
@@ -1277,6 +1322,11 @@ def _collect_playlists(urls: list[str], max_bytes: int, child_limit: int,
             f"freshProbeSkippedByBudget={status['freshProbeSkippedByBudget']}, "
             f"feedCount={len(urls)}, failedFeeds={len(failed) + failed_children}; keeping last-good"
         )
+    if kind == "television" and verified_count < min_routes:
+        status["coverageState"] = "below-minimum"
+        status["outcome"] = "partial"
+        log("television", "", f"Only {verified_count}/{min_routes} playable routes; "
+            "expanded feed candidates and probe budget were exhausted")
     if kind == "television" and missing_required_channels:
         status["coverageState"] = "partial"
         status["outcome"] = "partial"
@@ -1317,7 +1367,7 @@ def _collect_playlists(urls: list[str], max_bytes: int, child_limit: int,
             info = info.replace(",", f' group-title="{group}",', 1)
         output.append(info)
         output.extend(metadata)
-    return output, status
+    return stamp_playlist(output, status), status
 
 
 def collect_vod(config, max_bytes, max_depth, child_limit, limits=None):
@@ -1398,7 +1448,8 @@ def collect_playlists(urls, max_bytes, child_limit, previous_name,
         except Exception as error:
             failures[label] = f"{type(error).__name__}: {error}"
             for row in prior:
-                if row_rating(row) == label and retained_candidate(kind, stream_url(row)):
+                if kind != "television" and row_rating(row) == label and retained_candidate(
+                        kind, stream_url(row)):
                     info = replace_extinf_attribute(row[2], "xmintv-probe-state", "pending")
                     info = replace_extinf_attribute(info, "xmintv-probe-scope", "historical-unverified")
                     combined.append((row[0], row[1], info, row[3]))
@@ -1429,19 +1480,19 @@ def collect_playlists(urls, max_bytes, child_limit, previous_name,
                             for label in ("noadult", "adult")) else "complete")
     if kind == "television":
         report["videoFrameDecodePassedRoutes"] = sum(entry["available"] for entry in rating_counts.values())
-        report["verificationScope"] = "short-video-decode-and-bounded-hls-quality"
+        report["verificationScope"] = "playable-video-frame-and-bounded-hls-quality"
         report["qualityLimits"] = {
-            "continuousDecode": "not-performed",
+            "continuousDecode": "sampled-only",
             "interpretation": (
-                "short decode and bounded segment samples indicate current readability only; "
-                "they do not guarantee future stability, channel identity, or uninterrupted playback"
+                "only routes that passed the bounded video-frame decode are published; "
+                "continuous playback is not guaranteed"
             ),
         }
         report.setdefault("requiredChannelCoverage", {"missing": []})
     output = ["#EXTM3U"]
     for _, _, info, metadata in combined:
         output.extend([info, *metadata])
-    return output, report
+    return stamp_playlist(output, report), report
 
 
 def atomic_write(path: Path, data: bytes) -> None:

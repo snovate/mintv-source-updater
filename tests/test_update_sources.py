@@ -130,6 +130,21 @@ class SourceUpdaterTests(unittest.TestCase):
         )
         self.assertEqual([], selected)
 
+    def test_fair_channel_order_interleaves_alternate_routes(self):
+        rows = [
+            (channel, "央视", f'#EXTINF:-1 tvg-id="{channel}",{channel}',
+             [f"https://{host}.example/{channel}.m3u8"])
+            for channel, host in (
+                ("cctv1", "a"), ("cctv1", "b"), ("cctv1", "c"),
+                ("cctv2", "d"), ("cctv2", "e"), ("cctv3", "f"),
+            )
+        ]
+        ordered = UPDATER.fair_channel_order(rows)
+        self.assertEqual(
+            ["cctv1", "cctv2", "cctv3", "cctv1", "cctv2", "cctv1"],
+            [UPDATER.channel_key(row) for row in ordered],
+        )
+
     def test_probe_latency_marker_replaces_stale_measurement(self):
         row = (
             "CCTV-1 综合",
@@ -259,7 +274,7 @@ class SourceUpdaterTests(unittest.TestCase):
     def test_probe_routes_uses_video_decode_only_for_television(self):
         row = ("CCTV6", "央视", '#EXTINF:-1 tvg-id="cctv6",CCTV6',
                ["https://media.example/cctv6.m3u8"])
-        with mock.patch.object(UPDATER.television_quality, "inspect",
+        with mock.patch.object(UPDATER, "probe_television_route",
                                return_value=(True, 123, {})) as video_probe, \
                 mock.patch.object(UPDATER, "probe_stream",
                                   return_value=(True, 45)) as generic_probe:
@@ -270,6 +285,19 @@ class SourceUpdaterTests(unittest.TestCase):
             result, _ = UPDATER.probe_routes([row], "test", "live")
             self.assertEqual((True, 45), result[row[3][-1]])
             generic_probe.assert_called_once()
+
+    def test_single_television_route_probe_contract_returns_playability(self):
+        api = object()
+        with mock.patch.object(
+                UPDATER.television_quality, "_inspect",
+                return_value=(True, 120, {"decoded": True})) as inspect:
+            result = UPDATER.television_quality.TelevisionRouteProbe(api).probe(
+                "https://media.example/cctv1.m3u8", {}
+            )
+        self.assertTrue(result.available)
+        self.assertEqual(120, result.elapsed_ms)
+        self.assertTrue(result.details["decoded"])
+        inspect.assert_called_once()
 
     def test_television_baseline_unions_main_and_previous_and_classifies_known_legacy(self):
         main = '#EXTM3U\n#EXTINF:-1,CCTV-1 综合\nhttps://a.example/cctv1.m3u8\n'
@@ -329,7 +357,26 @@ class SourceUpdaterTests(unittest.TestCase):
         self.assertEqual(3, metrics["sampledVariants"])
         self.assertEqual("https://cdn.example/low.m3u8", metrics["lowRateFallbackUrl"])
 
-    def test_television_rank_caps_five_and_reserves_lower_rate_and_independent_host(self):
+    def test_television_master_is_rejected_when_a_sampled_rendition_fails(self):
+        api = type("Api", (), {
+            "fetch_probe": lambda self, url, **kwargs: (
+                b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=200000\nlow.m3u8\n"
+                b"#EXT-X-STREAM-INF:BANDWIDTH=900000\nhigh.m3u8\n",
+                "application/vnd.apple.mpegurl",
+            ),
+            "probe_television_video": mock.Mock(return_value=(True, 1000)),
+        })()
+        samples = iter(({"bitrate": 200000}, None))
+        with mock.patch.object(
+                UPDATER.television_quality, "sample_playlist",
+                side_effect=lambda *_args: next(samples)):
+            valid, _, _ = UPDATER.television_quality.inspect(
+                api, "https://cdn.example/master.m3u8", {}
+            )
+        self.assertFalse(valid)
+        api.probe_television_video.assert_not_called()
+
+    def test_television_rank_caps_five_and_prefers_response_speed_and_independent_host(self):
         rows = [
             ("CCTV-1 综合", "央视", f'#EXTINF:-1 tvg-id="cctv1",{i}', [f"https://{host}/{i}.m3u8"])
             for i, host in enumerate(("a.example", "a.example", "b.example", "c.example", "d.example", "e.example"))
@@ -354,6 +401,7 @@ class SourceUpdaterTests(unittest.TestCase):
         selected = UPDATER.television_quality.rank(api, rows, results, 100, 5, metrics)
         self.assertEqual(5, len(selected))
         self.assertEqual(5, len({UPDATER.stream_url(row) for row in selected}))
+        self.assertEqual(UPDATER.stream_url(rows[0]), UPDATER.stream_url(selected[0]))
         self.assertGreaterEqual(len({UPDATER.urllib.parse.urlsplit(UPDATER.stream_url(row)).hostname
                                      for row in selected}), 4)
 
@@ -377,7 +425,7 @@ class SourceUpdaterTests(unittest.TestCase):
                 max_per_channel=5, max_probe_routes=10, kind="television",
             )
         self.assertIn("https://media.example/cctv1.m3u8", lines)
-        self.assertEqual("not-performed", status["qualityLimits"]["continuousDecode"])
+        self.assertEqual("sampled-only", status["qualityLimits"]["continuousDecode"])
 
     def test_television_probe_rejects_non_media_payload(self):
         with mock.patch.object(UPDATER, "public_http_url", return_value=True), \
@@ -486,8 +534,11 @@ class SourceUpdaterTests(unittest.TestCase):
 
         self.assertEqual(["last-good", "new-candidates"], [call[0] for call in calls])
         self.assertEqual("https://new.example/live.m3u8", lines[2])
-        self.assertEqual("https://old.example/live.m3u8", lines[-1])
+        self.assertNotIn("https://old.example/live.m3u8", lines)
         self.assertIn('xmintv-probe-ms="210"', lines[1])
+        self.assertIn('xmintv-version="', lines[0])
+        self.assertIn('xmintv-content-sha256="', lines[0])
+        self.assertNotIn('xmintv-probe-state="pending"', "\n".join(lines))
         self.assertEqual(1, status["previousRoutes"])
         self.assertEqual(0, status["previousAvailableRoutes"])
         self.assertEqual(1, status["freshAvailableRoutes"])
